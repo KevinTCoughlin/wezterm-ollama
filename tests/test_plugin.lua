@@ -79,6 +79,21 @@ local ok, message = pcall(plugin.fetch_models, { host = "file:///etc/passwd" })
 assert_equal(ok, false, "invalid host rejected")
 assert(message:match("http:// or https://"), "invalid host error should be actionable")
 
+-- A scheme with no hostname used to pass and then query "http:/api/...".
+for _, host in ipairs({ "http://", "https:///" }) do
+  ok, message = pcall(plugin.apply_to_config, {}, { host = host })
+  assert_equal(ok, false, "host without a hostname rejected: " .. host)
+  assert(message:match("host must include a hostname"), "hostless URL error should be actionable")
+end
+
+-- Wrong types get the validation message, not a raw Lua indexing error.
+for _, sessions_dir in ipairs({ 5, false, {} }) do
+  ok, message = pcall(plugin.apply_to_config, {}, { sessions_dir = sessions_dir })
+  assert_equal(ok, false, "non-string sessions_dir rejected")
+  assert(message:match("sessions_dir must be a non%-empty path"),
+    "sessions_dir type error should be actionable: " .. tostring(message))
+end
+
 enqueue(true, "tags", "")
 local models = plugin.fetch_models({
   host = "http://127.0.0.1:11434/",

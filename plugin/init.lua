@@ -73,10 +73,16 @@ local function normalize_host(host)
   if not host:match("^https?://") then
     error("wezterm-ollama: host must use http:// or https://")
   end
+  if not host:match("^https?://[^/]") then
+    error("wezterm-ollama: host must include a hostname")
+  end
   return host:gsub("/+$", "")
 end
 
 local function expand_home(path)
+  if type(path) ~= "string" then
+    return path -- rejected by the sessions_dir check in resolve_opts
+  end
   if path == "~" or path:sub(1, 2) == "~/" then
     local home = os.getenv("HOME")
     if not home or home == "" then
