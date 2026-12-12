@@ -73,10 +73,16 @@ local function normalize_host(host)
   if not host:match("^https?://") then
     error("wezterm-ollama: host must use http:// or https://")
   end
+  if not host:match("^https?://[^/]") then
+    error("wezterm-ollama: host must include a hostname")
+  end
   return host:gsub("/+$", "")
 end
 
 local function expand_home(path)
+  if type(path) ~= "string" then
+    return path -- rejected by the sessions_dir check in resolve_opts
+  end
   if path == "~" or path:sub(1, 2) == "~/" then
     local home = os.getenv("HOME")
     if not home or home == "" then
@@ -142,7 +148,9 @@ local function safe_json_parse(output)
 end
 
 local function request_json(opts, path, timeout_seconds)
-  local success, output, stderr = wezterm.run_child_process({
+  -- run_child_process raises, rather than returning false, when curl cannot
+  -- be started. Treat that as an unavailable server too.
+  local ok, success, output, stderr = pcall(wezterm.run_child_process, {
     "curl",
     "--fail",
     "--silent",
@@ -155,6 +163,10 @@ local function request_json(opts, path, timeout_seconds)
     opts.host .. path,
   })
 
+  if not ok then
+    wezterm.log_error("wezterm-ollama: unable to run curl: " .. tostring(success):match("^[^\n]*"))
+    return nil
+  end
   if not success then
     if stderr and stderr ~= "" then
       wezterm.log_error("wezterm-ollama: Ollama request failed: " .. stderr:gsub("%s+$", ""))
@@ -259,6 +271,12 @@ local function smart_datetime()
   return string.format("%s %d:%02d%s", weekdays[date.wday], hour, date.min, ampm)
 end
 
+-- Drop the ":tag" suffix for display. A colon followed by a "/" is a registry
+-- port ("localhost:5000/library/llama3:latest"), not a tag separator.
+local function display_name(model)
+  return model:match("^(.+):[^:/]*$") or model
+end
+
 function M.get_status_elements(user_opts)
   local opts = user_opts and resolve_opts(user_opts) or resolved_opts or resolve_opts()
   local elements = {}
@@ -271,7 +289,7 @@ function M.get_status_elements(user_opts)
     table.insert(elements, { Text = "● " })
     if model then
       table.insert(elements, { Foreground = { Color = opts.colors.model } })
-      table.insert(elements, { Text = model:match("^([^:]+)") or model })
+      table.insert(elements, { Text = display_name(model) })
     else
       table.insert(elements, { Foreground = { Color = opts.colors.separator } })
       table.insert(elements, { Text = "idle" })
