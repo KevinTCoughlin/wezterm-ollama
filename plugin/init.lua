@@ -142,7 +142,9 @@ local function safe_json_parse(output)
 end
 
 local function request_json(opts, path, timeout_seconds)
-  local success, output, stderr = wezterm.run_child_process({
+  -- run_child_process raises, rather than returning false, when curl cannot
+  -- be started. Treat that as an unavailable server too.
+  local ok, success, output, stderr = pcall(wezterm.run_child_process, {
     "curl",
     "--fail",
     "--silent",
@@ -155,6 +157,10 @@ local function request_json(opts, path, timeout_seconds)
     opts.host .. path,
   })
 
+  if not ok then
+    wezterm.log_error("wezterm-ollama: unable to run curl: " .. tostring(success):match("^[^\n]*"))
+    return nil
+  end
   if not success then
     if stderr and stderr ~= "" then
       wezterm.log_error("wezterm-ollama: Ollama request failed: " .. stderr:gsub("%s+$", ""))

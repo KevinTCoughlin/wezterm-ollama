@@ -1,6 +1,7 @@
 local responses = {}
 local calls = {}
 local errors = {}
+local unexpected = {}
 
 local wezterm = {
   action = {},
@@ -22,7 +23,11 @@ function wezterm.run_child_process(command)
   table.insert(calls, command)
   local response = table.remove(responses, 1)
   if not response then
+    table.insert(unexpected, table.concat(command, " "))
     error("unexpected process call: " .. table.concat(command, " "))
+  end
+  if response.raise then
+    error(response.raise, 0)
   end
   return table.unpack(response)
 end
@@ -114,6 +119,23 @@ status = plugin.check_status({
 assert_equal(status, "stopped", "failed request status")
 assert(errors[#errors]:match("connection refused"), "curl failure should be logged")
 
+-- WezTerm raises when the program cannot be started (curl not installed).
+table.insert(responses, { raise = "No such file or directory (os error 2)\nstack traceback:\n\t[C]: in ?" })
+local missing_curl = { host = "http://127.0.0.6:11434", update_interval = 60000, icon = "L" }
+local raised_ok, elements = pcall(plugin.get_status_elements, missing_curl)
+assert(raised_ok, "missing curl must not raise from the status bar: " .. tostring(elements))
+assert_equal(elements[#elements].Text, "○ off", "missing curl status text")
+assert_equal(errors[#errors], "wezterm-ollama: unable to run curl: No such file or directory (os error 2)",
+  "missing curl should be logged")
+local calls_before = #calls
+plugin.get_status_elements(missing_curl)
+assert_equal(#calls, calls_before, "missing curl must be retried once per update_interval, not per tick")
+
+table.insert(responses, { raise = "No such file or directory (os error 2)" })
+raised_ok, models = pcall(plugin.fetch_models, { host = "http://127.0.0.6:11434", cache_ttl = 0 })
+assert(raised_ok, "missing curl must not raise from the model selector: " .. tostring(models))
+assert_equal(#models, 0, "missing curl model list")
+
 enqueue(true, "wrong-shape", "")
 models = plugin.fetch_models({
   host = "http://127.0.0.5:11434",
@@ -137,5 +159,7 @@ local options = plugin.apply_to_config(config, {
 assert_equal(#config.keys, 0, "disabled default keys")
 assert_equal(options.host, "http://127.0.0.1:11434", "default host")
 assert_equal(options.sessions_dir, os.getenv("HOME") .. "/.ollama/test-sessions", "home expansion")
+
+assert_equal(#unexpected, 0, "unexpected process calls: " .. table.concat(unexpected, "; "))
 
 print("all tests passed")
