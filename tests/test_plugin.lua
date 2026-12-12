@@ -44,6 +44,8 @@ function wezterm.json_parse(value)
     return { models = { { name = "llama3.2:latest" } } }
   elseif value == "idle" then
     return { models = {} }
+  elseif value:match("^running:") then
+    return { models = { { name = value:sub(#"running:" + 1) } } }
   elseif value == "wrong-shape" then
     return { message = "not an Ollama model response" }
   end
@@ -135,6 +137,23 @@ table.insert(responses, { raise = "No such file or directory (os error 2)" })
 raised_ok, models = pcall(plugin.fetch_models, { host = "http://127.0.0.6:11434", cache_ttl = 0 })
 assert(raised_ok, "missing curl must not raise from the model selector: " .. tostring(models))
 assert_equal(#models, 0, "missing curl model list")
+
+-- The status bar shows the model without its tag. A registry port is not a tag.
+local display_cases = {
+  { "llama3.2:latest", "llama3.2" },
+  { "hf.co/user/repo-GGUF:Q4_K_M", "hf.co/user/repo-GGUF" },
+  { "localhost:5000/library/llama3:latest", "localhost:5000/library/llama3" },
+  { "localhost:5000/library/llama3", "localhost:5000/library/llama3" },
+  { "no-tag", "no-tag" },
+}
+for index, case in ipairs(display_cases) do
+  enqueue(true, "running:" .. case[1], "")
+  elements = plugin.get_status_elements({
+    host = "http://127.0.1." .. index .. ":11434",
+    update_interval = 0,
+  })
+  assert_equal(elements[#elements].Text, case[2], "status text for " .. case[1])
+end
 
 enqueue(true, "wrong-shape", "")
 models = plugin.fetch_models({

@@ -265,6 +265,12 @@ local function smart_datetime()
   return string.format("%s %d:%02d%s", weekdays[date.wday], hour, date.min, ampm)
 end
 
+-- Drop the ":tag" suffix for display. A colon followed by a "/" is a registry
+-- port ("localhost:5000/library/llama3:latest"), not a tag separator.
+local function display_name(model)
+  return model:match("^(.+):[^:/]*$") or model
+end
+
 function M.get_status_elements(user_opts)
   local opts = user_opts and resolve_opts(user_opts) or resolved_opts or resolve_opts()
   local elements = {}
@@ -277,7 +283,7 @@ function M.get_status_elements(user_opts)
     table.insert(elements, { Text = "● " })
     if model then
       table.insert(elements, { Foreground = { Color = opts.colors.model } })
-      table.insert(elements, { Text = model:match("^([^:]+)") or model })
+      table.insert(elements, { Text = display_name(model) })
     else
       table.insert(elements, { Foreground = { Color = opts.colors.separator } })
       table.insert(elements, { Text = "idle" })
