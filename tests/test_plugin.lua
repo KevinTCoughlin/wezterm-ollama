@@ -194,6 +194,162 @@ assert_equal(#config.keys, 0, "disabled default keys")
 assert_equal(options.host, "http://127.0.0.1:11434", "default host")
 assert_equal(options.sessions_dir, os.getenv("HOME") .. "/.ollama/test-sessions", "home expansion")
 
+-- A stand-in window that records toasts and the actions it is asked to perform.
+local function fake_window()
+  local window = { toasts = {}, performed = {} }
+  function window:toast_notification(title, message)
+    table.insert(self.toasts, title .. ": " .. message)
+  end
+  function window:perform_action(performed_action, pane)
+    table.insert(self.performed, { action = performed_action, pane = pane })
+  end
+  return window
+end
+
+-- Option validation reports what is wrong instead of a Lua error later.
+local invalid_options = {
+  { "not a table", "options must be a table" },
+  { { cache_ttl = -1 }, "cache_ttl must be a non%-negative number" },
+  { { cache_ttl = "30" }, "cache_ttl must be a non%-negative number" },
+  { { update_interval = -5 }, "update_interval must be a non%-negative number" },
+  { { keys = "i" }, "keys and colors must be tables" },
+  { { colors = false }, "keys and colors must be tables" },
+  { { ollama_path = "" }, "ollama_path must be a non%-empty string" },
+  { { sessions_dir = "-rf" }, "sessions_dir must be a non%-empty path" },
+  { { host = 11434 }, "host must be a non%-empty HTTP%(S%) URL" },
+}
+for _, case in ipairs(invalid_options) do
+  ok, message = pcall(plugin.apply_to_config, {}, case[1])
+  assert_equal(ok, false, "invalid options rejected: " .. case[2])
+  assert(tostring(message):match(case[2]), "error for " .. case[2] .. ": " .. tostring(message))
+end
+ok, message = pcall(plugin.apply_to_config, nil)
+assert_equal(ok, false, "a missing config is rejected")
+assert(message:match("config must be a config builder"), "config error should be actionable")
+
+-- Nested tables merge over the defaults rather than replacing them.
+options = plugin.apply_to_config({}, { colors = { running = "#000000" }, sessions_dir = "/tmp/s" })
+assert_equal(options.colors.running, "#000000", "overridden color")
+assert_equal(options.colors.stopped, plugin.defaults.colors.stopped, "colors not overridden keep defaults")
+assert_equal(plugin.defaults.colors.running, "#9ece6a", "defaults are not mutated by options")
+
+-- The model list is cached per host for cache_ttl seconds.
+enqueue(true, "tags", "")
+local cached_opts = { host = "http://127.0.2.1:11434", cache_ttl = 3600 }
+assert_equal(#plugin.fetch_models(cached_opts), 2, "first fetch")
+calls_before = #calls
+assert_equal(#plugin.fetch_models(cached_opts), 2, "cached fetch")
+assert_equal(#calls, calls_before, "a fresh cache does not call curl")
+enqueue(true, "tags", "")
+plugin.fetch_models({ host = "http://127.0.2.2:11434", cache_ttl = 3600 })
+assert_equal(#calls, calls_before + 1, "another host is fetched, not served from the cache")
+
+-- Server status is checked at most once per update_interval, per host.
+enqueue(true, "running", "")
+local status_opts = { host = "http://127.0.2.3:11434", update_interval = 60000 }
+assert_equal(plugin.check_status(status_opts), "running", "first status check")
+calls_before = #calls
+assert_equal(plugin.check_status(status_opts), "running", "status within the interval")
+assert_equal(#calls, calls_before, "status within the interval does not call curl")
+
+-- An idle server shows "idle" in the status bar.
+enqueue(true, "idle", "")
+elements = plugin.get_status_elements({ host = "http://127.0.2.4:11434", update_interval = 0 })
+assert_equal(elements[#elements].Text, "idle", "idle status text")
+
+-- Invalid JSON from the server reads as stopped, and is logged.
+enqueue(true, "{not json", "")
+status = plugin.check_status({ host = "http://127.0.2.5:11434", update_interval = 0 })
+assert_equal(status, "stopped", "invalid JSON status")
+assert_equal(errors[#errors], "wezterm-ollama: invalid JSON returned by Ollama", "invalid JSON logged")
+
+-- The clock reads like "Mon 9:05a".
+local clock = plugin.smart_datetime()
+assert(clock:match("^%u%l%l 1?%d:%d%d[ap]$"), "smart_datetime format: " .. clock)
+elements = plugin.get_datetime_elements({})
+assert_equal(elements[#elements].Text, clock .. "  ", "datetime element text")
+
+-- Model selector: labels carry size and parameters, and choosing one opens it.
+enqueue(true, "tags", "")
+local selector = plugin.create_model_selector_action({
+  host = "http://127.0.2.6:11434",
+  cache_ttl = 0,
+  ollama_path = "/opt/ollama",
+})
+local window = fake_window()
+selector(window, "pane-1")
+local picker = window.performed[1].action
+assert_equal(picker.kind, "InputSelector", "selector opens an InputSelector")
+assert_equal(window.performed[1].pane, "pane-1", "selector runs in the calling pane")
+assert_equal(picker.options.choices[1].label, "llama3.2:latest (3B, 2.0GB)", "label with params and size")
+assert_equal(picker.options.choices[2].label, "gemma:2b (1.0GB)", "label without params")
+assert_equal(picker.options.choices[2].id, "gemma:2b", "choice id is the model name")
+
+local inner = fake_window()
+picker.options.action(inner, "pane-2", nil)
+assert_equal(#inner.performed, 0, "cancelling the selector does nothing")
+picker.options.action(inner, "pane-2", "gemma:2b")
+local spawned = inner.performed[1].action
+assert_equal(spawned.kind, "SpawnCommandInNewTab", "choosing a model opens a tab")
+assert_equal(table.concat(spawned.options.args, " "), "/opt/ollama run gemma:2b", "tab runs the model")
+assert_equal(spawned.options.set_environment_variables.OLLAMA_MODEL, "gemma:2b", "tab gets OLLAMA_MODEL")
+
+enqueue(false, "", "connection refused\n")
+window = fake_window()
+plugin.create_model_selector_action({ host = "http://127.0.2.7:11434", cache_ttl = 0 })(window, "pane")
+assert_equal(window.toasts[1], "Ollama: No models found. Is Ollama running?", "no models toast")
+assert_equal(#window.performed, 0, "no selector without models")
+
+-- Quick chat with no default model falls back to the selector.
+local quick = plugin.create_quick_chat_action({ host = "http://127.0.2.8:11434" })
+assert_equal(type(quick), "function", "quick chat without a default model is the selector")
+
+-- Sessions.
+window = fake_window()
+plugin.create_session_picker_action({})(window, "pane")
+assert_equal(window.toasts[1], "Ollama: Session persistence not enabled", "sessions disabled toast")
+
+local session_lines = {}
+for day = 1, 25 do
+  table.insert(session_lines, string.format("/s/llama3.2:latest_2026-12-%02d.json", day))
+end
+table.insert(session_lines, "/s/notes.txt")
+enqueue(true, table.concat(session_lines, "\n") .. "\n", "")
+window = fake_window()
+plugin.create_session_picker_action({ save_sessions = true, sessions_dir = "/s" })(window, "pane")
+local find_call = calls[#calls]
+assert_equal(find_call[1] .. " " .. find_call[2], "find /s", "sessions listed from sessions_dir")
+local session_choices = window.performed[1].action.options.choices
+assert_equal(#session_choices, 20, "at most 20 sessions are offered")
+assert_equal(session_choices[1].label, "llama3.2:latest_2026-12-25", "latest session first")
+assert_equal(session_choices[1].id, "/s/llama3.2:latest_2026-12-25.json", "session id is its path")
+
+inner = fake_window()
+window.performed[1].action.options.action(inner, "pane", session_choices[1].id, session_choices[1].label)
+assert_equal(inner.performed[1].action.options.args[3], "llama3.2:latest", "resume runs the session's model")
+
+enqueue(false, "", "find: '/s': No such file or directory\n")
+window = fake_window()
+plugin.create_session_picker_action({ save_sessions = true, sessions_dir = "/s" })(window, "pane")
+assert_equal(window.toasts[1], "Ollama: No saved sessions found", "no sessions toast")
+
+-- apply_to_config with sessions creates the directory and binds the picker.
+enqueue(true, "", "")
+config = {}
+plugin.apply_to_config(config, { save_sessions = true, sessions_dir = "/s" })
+assert_equal(table.concat(calls[#calls], " "), "mkdir -p -- /s", "sessions directory created")
+assert_equal(#config.keys, 3, "selector, quick chat and session keys bound")
+assert_equal(config.keys[3].mods, "LEADER|SHIFT", "session picker binding")
+
+enqueue(false, "", "mkdir: permission denied\n")
+plugin.apply_to_config({}, { save_sessions = true, sessions_dir = "/root/s" })
+assert_equal(errors[#errors], "wezterm-ollama: failed to create sessions directory: /root/s",
+  "sessions directory failure logged")
+
+-- Functions built after apply_to_config use its options.
+local applied = plugin.create_quick_chat_action()
+assert_equal(type(applied), "function", "quick chat built from applied options")
+
 assert_equal(#unexpected, 0, "unexpected process calls: " .. table.concat(unexpected, "; "))
 
 print("all tests passed")
