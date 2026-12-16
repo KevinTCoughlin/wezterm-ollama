@@ -72,6 +72,16 @@ local function assert_equal(actual, expected, message)
   end
 end
 
+-- The plugin reads OLLAMA_HOST. Hide the developer's own and let tests set it.
+local fake_env = {}
+local real_getenv = os.getenv
+function os.getenv(name) -- luacheck: ignore
+  if name == "OLLAMA_HOST" then
+    return fake_env.OLLAMA_HOST
+  end
+  return real_getenv(name)
+end
+
 local plugin = dofile("plugin/init.lua")
 
 assert_equal(plugin._VERSION, "1.0.0", "version")
@@ -390,6 +400,116 @@ enqueue(true, "idle", "")
 plugin.check_status({ host = "http://127.0.2.10:11434", update_interval = 0 })
 local bounded = table.concat(calls[#calls], " ")
 assert(bounded:match("%-%-max%-filesize %d+"), "curl bounds the response size: " .. bounded)
+
+-- Option precedence: the options passed to a call, then the options given to
+-- apply_to_config, then OLLAMA_HOST (host only), then the defaults.
+do
+  local fresh = dofile("plugin/init.lua")
+  fresh.apply_to_config({}, {
+    host = "http://cfg-box:11434/", ollama_path = "/cfg/ollama", icon = "L",
+    colors = { model = "#000001" }, keys = { select_model = false, quick_chat = false },
+  })
+
+  -- Helpers given only some options keep the configured host, path and icon.
+  local chat = fresh.create_quick_chat_action({ default_model = "gemma:2b" })
+  assert_equal(chat.options.set_environment_variables.OLLAMA_HOST, "http://cfg-box:11434",
+    "quick chat keeps the apply_to_config host")
+  assert_equal(chat.options.args[1], "/cfg/ollama", "quick chat keeps the apply_to_config ollama_path")
+
+  enqueue(true, "tags", "")
+  local picker_window = fake_window()
+  fresh.create_model_selector_action({ cache_ttl = 0 })(picker_window, "pane")
+  assert_equal(calls[#calls][#calls[#calls]], "http://cfg-box:11434/api/tags", "selector lists the configured host")
+  local selector_action = picker_window.performed[1].action
+  assert_equal(selector_action.options.title, "L Select Ollama Model", "selector keeps the configured icon")
+  local picked = fake_window()
+  selector_action.options.action(picked, "pane", "gemma:2b")
+  assert_equal(picked.performed[1].action.options.set_environment_variables.OLLAMA_HOST, "http://cfg-box:11434",
+    "selector tab runs on the configured host")
+
+  enqueue(true, "/s/gemma:2b_2026-12-01.json\n", "")
+  local session_window = fake_window()
+  fresh.create_session_picker_action({ save_sessions = true, sessions_dir = "/s" })(session_window, "pane")
+  local resumed = fake_window()
+  session_window.performed[1].action.options.action(resumed, "pane", "/s/gemma:2b_2026-12-01.json",
+    "gemma:2b_2026-12-01")
+  assert_equal(resumed.performed[1].action.options.set_environment_variables.OLLAMA_HOST, "http://cfg-box:11434",
+    "session picker keeps the configured host")
+
+  enqueue(true, "running", "")
+  fresh.check_status({ update_interval = 0 })
+  assert_equal(calls[#calls][#calls[#calls]], "http://cfg-box:11434/api/ps", "check_status uses the configured host")
+  enqueue(true, "tags", "")
+  fresh.fetch_models({ cache_ttl = 0 })
+  assert_equal(calls[#calls][#calls[#calls]], "http://cfg-box:11434/api/tags", "fetch_models uses the configured host")
+  -- Served from the status cache for the configured host: no new request.
+  local calls_before_status = #calls
+  local status_elements = fresh.get_status_elements({ update_interval = 60000, colors = { running = "#000002" } })
+  assert_equal(#calls, calls_before_status, "status reuses the configured host's cached check")
+  assert_equal(status_elements[1].Foreground.Color, "#000001", "nested options merge over the configured ones")
+  assert_equal(status_elements[2].Text, "L ", "status keeps the configured icon")
+  assert_equal(status_elements[3].Foreground.Color, "#000002", "per-call nested option wins")
+
+  -- Options passed to the call win over apply_to_config.
+  chat = fresh.create_quick_chat_action({ host = "http://call-box:1", default_model = "gemma:2b",
+    ollama_path = "/call/ollama" })
+  assert_equal(chat.options.set_environment_variables.OLLAMA_HOST, "http://call-box:1", "per-call host wins")
+  assert_equal(chat.options.args[1], "/call/ollama", "per-call ollama_path wins")
+
+  -- OLLAMA_HOST is used when neither the call nor apply_to_config sets host.
+  fake_env.OLLAMA_HOST = "gpu-box"
+  local env_plugin = dofile("plugin/init.lua")
+  chat = env_plugin.create_quick_chat_action({ default_model = "gemma:2b" })
+  assert_equal(chat.options.set_environment_variables.OLLAMA_HOST, "http://gpu-box:11434",
+    "OLLAMA_HOST replaces the default host")
+  local applied_env = env_plugin.apply_to_config({}, { keys = { select_model = false, quick_chat = false } })
+  assert_equal(applied_env.host, "http://gpu-box:11434", "apply_to_config without host uses OLLAMA_HOST")
+  assert_equal(env_plugin.defaults.host, "http://127.0.0.1:11434", "the published defaults are unchanged")
+  chat = env_plugin.create_quick_chat_action({ default_model = "gemma:2b" })
+  assert_equal(chat.options.set_environment_variables.OLLAMA_HOST, "http://gpu-box:11434",
+    "helpers after apply_to_config keep the OLLAMA_HOST host")
+  env_plugin.apply_to_config({}, { host = "http://cfg-box:11434" })
+  chat = env_plugin.create_quick_chat_action({ default_model = "gemma:2b" })
+  assert_equal(chat.options.set_environment_variables.OLLAMA_HOST, "http://cfg-box:11434",
+    "an apply_to_config host wins over OLLAMA_HOST")
+  chat = env_plugin.create_quick_chat_action({ host = "http://call-box:1", default_model = "gemma:2b" })
+  assert_equal(chat.options.set_environment_variables.OLLAMA_HOST, "http://call-box:1",
+    "a per-call host wins over OLLAMA_HOST")
+  enqueue(true, "running", "")
+  dofile("plugin/init.lua").check_status({ update_interval = 0 })
+  assert_equal(calls[#calls][#calls[#calls]], "http://gpu-box:11434/api/ps", "status checks use OLLAMA_HOST")
+
+  -- OLLAMA_HOST forms, read like the ollama CLI does.
+  local env_cases = {
+    { "gpu-box:11500", "http://gpu-box:11500" },
+    { "0.0.0.0", "http://0.0.0.0:11434" },
+    { ":8080", "http://127.0.0.1:8080" },
+    { "  \"gpu-box:1\"  ", "http://gpu-box:1" },
+    { "http://gpu-box", "http://gpu-box:80" },
+    { "https://ollama.example.com/base/", "https://ollama.example.com:443/base" },
+    { "https://ollama.example.com:8443", "https://ollama.example.com:8443" },
+    { "[::1]:9000", "http://[::1]:9000" },
+    { "::1", "http://[::1]:11434" },
+    { "gpu-box:notaport", "http://gpu-box:11434" },
+    { "", "http://127.0.0.1:11434" },
+  }
+  for _, case in ipairs(env_cases) do
+    fake_env.OLLAMA_HOST = case[1]
+    chat = dofile("plugin/init.lua").create_quick_chat_action({ default_model = "gemma:2b" })
+    assert_equal(chat.options.set_environment_variables.OLLAMA_HOST, case[2], "OLLAMA_HOST=" .. case[1])
+  end
+
+  -- An OLLAMA_HOST the plugin cannot use is logged and ignored.
+  fake_env.OLLAMA_HOST = "unix:///run/ollama.sock"
+  local errors_before = #errors
+  chat = dofile("plugin/init.lua").create_quick_chat_action({ default_model = "gemma:2b" })
+  assert_equal(chat.options.set_environment_variables.OLLAMA_HOST, "http://127.0.0.1:11434",
+    "unusable OLLAMA_HOST falls back to the default")
+  assert_equal(#errors, errors_before + 1, "unusable OLLAMA_HOST is logged")
+  assert(errors[#errors]:match("ignoring OLLAMA_HOST=unix:///run/ollama.sock: host must use http"),
+    "OLLAMA_HOST error: " .. errors[#errors])
+  fake_env.OLLAMA_HOST = nil
+end
 
 assert_equal(#unexpected, 0, "unexpected process calls: " .. table.concat(unexpected, "; "))
 

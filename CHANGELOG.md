@@ -5,8 +5,21 @@ All notable changes to this project are documented here. The project follows
 
 ## Unreleased
 
+### Changed
+
+- **Behaviour change:** when neither the call nor `apply_to_config` sets
+  `host`, the plugin uses `OLLAMA_HOST` from WezTerm's environment, like the
+  `ollama` CLI, before falling back to `http://127.0.0.1:11434`. An unusable
+  value is logged and ignored. `M.defaults.host` is unchanged.
+
 ### Fixed
 
+- `create_model_selector_action(opts)`, `create_quick_chat_action(opts)`,
+  `create_session_picker_action(opts)`, `get_status_elements(opts)`,
+  `get_datetime_elements(opts)`, `check_status(opts)` and `fetch_models(opts)`
+  merged `opts` over the defaults, dropping a `host` (or `ollama_path`, `icon`,
+  ...) given to `apply_to_config`. They now merge over the `apply_to_config`
+  options: call options > `apply_to_config` > `OLLAMA_HOST` > defaults.
 - Load the plugin without relying on a hard-coded checkout path.
 - Parse Ollama responses as JSON and handle HTTP, timeout, and malformed-response failures.
 - Resolve partial options consistently for public action helpers.

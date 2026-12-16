@@ -99,12 +99,74 @@ local function valid_model_name(name)
   return type(name) == "string" and name ~= "" and name:sub(1, 1) ~= "-"
 end
 
-local function resolve_opts(user_opts)
+-- OLLAMA_HOST as the ollama CLI reads it (envconfig.Host): optional quotes,
+-- scheme (default http), host (default 127.0.0.1), port (default 11434, or
+-- 80/443 when the scheme is given) and path. "0.0.0.0", "gpu-box:11434",
+-- ":8080" and "https://ollama.example.com/base" are all accepted.
+-- Returns nil when it is unset or empty.
+local function host_from_env(value)
+  if type(value) ~= "string" then
+    return nil
+  end
+  value = value:match("^%s*(.-)%s*$"):gsub("^[\"']+", ""):gsub("[\"']+$", "")
+  value = value:match("^%s*(.-)%s*$")
+  if value == "" then
+    return nil
+  end
+
+  local scheme, rest = value:match("^([%a][%w+.-]*)://(.*)$")
+  local default_port = "11434"
+  if not scheme then
+    scheme, rest = "http", value
+  elseif scheme == "http" then
+    default_port = "80"
+  elseif scheme == "https" then
+    default_port = "443"
+  end
+
+  local hostport, path = rest:match("^([^/]*)(.*)$")
+  local host, port
+  if hostport:sub(1, 1) == "[" then
+    host, port = hostport:match("^(%[[^%]]*%]):?([^:]*)$")
+  elseif select(2, hostport:gsub(":", "")) > 1 then
+    host, port = "[" .. hostport .. "]", "" -- bare IPv6 address
+  else
+    host, port = hostport:match("^([^:]*):?(.*)$")
+  end
+  if not host then
+    host, port = hostport, ""
+  end
+  if host == "" then
+    host = "127.0.0.1"
+  end
+  local port_number = port:match("^%d+$") and tonumber(port)
+  if not port_number or port_number > 65535 then
+    port = default_port
+  end
+  return scheme .. "://" .. host .. ":" .. port .. path
+end
+
+-- Precedence, highest first: the options passed to the call, the options
+-- given to apply_to_config (`base`), OLLAMA_HOST (host only, when neither
+-- sets one), then the defaults.
+local function resolve_opts(user_opts, base)
   if user_opts ~= nil and type(user_opts) ~= "table" then
     error("wezterm-ollama: options must be a table")
   end
 
-  local opts = copy_table(defaults)
+  local opts = copy_table(base or defaults)
+  if not base and (user_opts == nil or user_opts.host == nil) then
+    local env_host = host_from_env(os.getenv("OLLAMA_HOST"))
+    if env_host then
+      local ok, normalized = pcall(normalize_host, env_host)
+      if ok then
+        opts.host = normalized
+      else
+        wezterm.log_error("wezterm-ollama: ignoring OLLAMA_HOST=" .. tostring(os.getenv("OLLAMA_HOST"))
+          .. ": " .. tostring(normalized):gsub("^.-wezterm%-ollama: ", ""))
+      end
+    end
+  end
   for key, value in pairs(user_opts or {}) do
     if type(opts[key]) == "table" and type(value) == "table" then
       for nested_key, nested_value in pairs(value) do
@@ -294,7 +356,7 @@ local function display_name(model)
 end
 
 function M.get_status_elements(user_opts)
-  local opts = user_opts and resolve_opts(user_opts) or resolved_opts or resolve_opts()
+  local opts = user_opts and resolve_opts(user_opts, resolved_opts) or resolved_opts or resolve_opts()
   local elements = {}
   local status, model = check_server_status(opts)
 
@@ -318,7 +380,7 @@ function M.get_status_elements(user_opts)
 end
 
 function M.get_datetime_elements(user_opts)
-  local opts = user_opts and resolve_opts(user_opts) or resolved_opts or resolve_opts()
+  local opts = user_opts and resolve_opts(user_opts, resolved_opts) or resolved_opts or resolve_opts()
   return {
     { Foreground = { Color = opts.colors.separator } },
     { Text = "  │  " },
@@ -451,15 +513,15 @@ local function create_session_picker_action_internal(opts)
 end
 
 function M.create_model_selector_action(user_opts)
-  return create_model_selector_action_internal(resolve_opts(user_opts or resolved_opts))
+  return create_model_selector_action_internal(resolve_opts(user_opts, resolved_opts))
 end
 
 function M.create_quick_chat_action(user_opts)
-  return create_quick_chat_action_internal(resolve_opts(user_opts or resolved_opts))
+  return create_quick_chat_action_internal(resolve_opts(user_opts, resolved_opts))
 end
 
 function M.create_session_picker_action(user_opts)
-  return create_session_picker_action_internal(resolve_opts(user_opts or resolved_opts))
+  return create_session_picker_action_internal(resolve_opts(user_opts, resolved_opts))
 end
 
 function M.apply_to_config(config, user_opts)
@@ -499,11 +561,11 @@ function M.apply_to_config(config, user_opts)
 end
 
 function M.check_status(user_opts)
-  return check_server_status(resolve_opts(user_opts or resolved_opts))
+  return check_server_status(resolve_opts(user_opts, resolved_opts))
 end
 
 function M.fetch_models(user_opts)
-  return fetch_models(resolve_opts(user_opts or resolved_opts))
+  return fetch_models(resolve_opts(user_opts, resolved_opts))
 end
 
 M.smart_datetime = smart_datetime
