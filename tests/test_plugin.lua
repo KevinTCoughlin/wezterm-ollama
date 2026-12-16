@@ -46,6 +46,8 @@ function wezterm.json_parse(value)
     return { models = {} }
   elseif value:match("^running:") then
     return { models = { { name = value:sub(#"running:" + 1) } } }
+  elseif value == "dash-names" then
+    return { models = { { name = "--insecure" }, { name = "", model = "-h" }, { name = "qwen3:8b" } } }
   elseif value == "wrong-shape" then
     return { message = "not an Ollama model response" }
   end
@@ -349,6 +351,45 @@ assert_equal(errors[#errors], "wezterm-ollama: failed to create sessions directo
 -- Functions built after apply_to_config use its options.
 local applied = plugin.create_quick_chat_action()
 assert_equal(type(applied), "function", "quick chat built from applied options")
+
+-- `ollama run` reads OLLAMA_HOST, so a tab opened from a model listed on a
+-- non-default host must run against that host, not the local default.
+enqueue(true, "tags", "")
+local remote_opts = { host = "http://gpu-box:11434/", cache_ttl = 0, ollama_path = "/opt/ollama" }
+window = fake_window()
+plugin.create_model_selector_action(remote_opts)(window, "pane")
+inner = fake_window()
+window.performed[1].action.options.action(inner, "pane", "gemma:2b")
+assert_equal(inner.performed[1].action.options.set_environment_variables.OLLAMA_HOST, "http://gpu-box:11434",
+  "selector tab runs against the configured host")
+local remote_quick = plugin.create_quick_chat_action({ host = "http://gpu-box:11434", default_model = "gemma:2b" })
+assert_equal(remote_quick.options.set_environment_variables.OLLAMA_HOST, "http://gpu-box:11434",
+  "quick chat tab runs against the configured host")
+assert_equal(remote_quick.options.set_environment_variables.OLLAMA_MODEL, "gemma:2b", "quick chat OLLAMA_MODEL")
+
+-- A model name is an argument to `ollama run`: one starting with "-" would be
+-- read as a flag, so it is dropped from the server's list and rejected as a default.
+enqueue(true, "dash-names", "")
+models = plugin.fetch_models({ host = "http://127.0.2.9:11434", cache_ttl = 0 })
+assert_equal(#models, 1, "model names starting with - are dropped")
+assert_equal(models[1].name, "qwen3:8b", "the valid model is kept")
+for _, bad_model in ipairs({ "--verbose", "", 5 }) do
+  ok, message = pcall(plugin.create_quick_chat_action, { default_model = bad_model })
+  assert_equal(ok, false, "invalid default_model rejected: " .. tostring(bad_model))
+  assert(tostring(message):match("default_model must be a model name"), "default_model error: " .. tostring(message))
+end
+enqueue(true, "/s/-x_2026-12-01.json\n", "")
+window = fake_window()
+plugin.create_session_picker_action({ save_sessions = true, sessions_dir = "/s" })(window, "pane")
+inner = fake_window()
+window.performed[1].action.options.action(inner, "pane", "/s/-x_2026-12-01.json", "-x_2026-12-01")
+assert_equal(#inner.performed, 0, "a session named like a flag is not run")
+
+-- Responses are bounded in size as well as time.
+enqueue(true, "idle", "")
+plugin.check_status({ host = "http://127.0.2.10:11434", update_interval = 0 })
+local bounded = table.concat(calls[#calls], " ")
+assert(bounded:match("%-%-max%-filesize %d+"), "curl bounds the response size: " .. bounded)
 
 assert_equal(#unexpected, 0, "unexpected process calls: " .. table.concat(unexpected, "; "))
 

@@ -93,6 +93,12 @@ local function expand_home(path)
   return path
 end
 
+-- Model names reach `ollama run` as an argument, so one starting with "-"
+-- would be read as a flag.
+local function valid_model_name(name)
+  return type(name) == "string" and name ~= "" and name:sub(1, 1) ~= "-"
+end
+
 local function resolve_opts(user_opts)
   if user_opts ~= nil and type(user_opts) ~= "table" then
     error("wezterm-ollama: options must be a table")
@@ -125,6 +131,9 @@ local function resolve_opts(user_opts)
   if type(opts.keys) ~= "table" or type(opts.colors) ~= "table" then
     error("wezterm-ollama: keys and colors must be tables")
   end
+  if opts.default_model ~= nil and not valid_model_name(opts.default_model) then
+    error("wezterm-ollama: default_model must be a model name such as \"llama3.2\"")
+  end
   if type(opts.sessions_dir) ~= "string" or opts.sessions_dir == ""
       or opts.sessions_dir:sub(1, 1) == "-" then
     error("wezterm-ollama: sessions_dir must be a non-empty path")
@@ -134,6 +143,11 @@ local function resolve_opts(user_opts)
 end
 
 local resolved_opts = nil
+
+-- Ollama's /api/tags is a few hundred bytes per model. Anything far larger is
+-- not an Ollama answer, and the whole body is held in memory and parsed on the
+-- GUI thread, so stop reading it.
+local MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 
 local function safe_json_parse(output)
   if type(output) ~= "string" or output == "" then
@@ -159,6 +173,8 @@ local function request_json(opts, path, timeout_seconds)
     tostring(timeout_seconds),
     "--max-time",
     tostring(timeout_seconds),
+    "--max-filesize",
+    tostring(MAX_RESPONSE_BYTES),
     "--",
     opts.host .. path,
   })
@@ -186,7 +202,7 @@ local function parse_model_info(response)
   for _, model in ipairs(response.models) do
     if type(model) == "table" then
       local name = model.name or model.model
-      if type(name) == "string" and name ~= "" and not seen[name] then
+      if valid_model_name(name) and not seen[name] then
         seen[name] = true
         local details = type(model.details) == "table" and model.details or {}
         table.insert(models, {
@@ -210,7 +226,7 @@ local function parse_running_models(response)
   for _, model in ipairs(response.models) do
     if type(model) == "table" then
       local name = model.name or model.model
-      if type(name) == "string" and name ~= "" and not seen[name] then
+      if valid_model_name(name) and not seen[name] then
         seen[name] = true
         table.insert(models, name)
       end
@@ -322,6 +338,15 @@ local function format_size(bytes)
   return string.format("%.0fMB", bytes / (1024 * 1024))
 end
 
+-- `ollama run` talks to OLLAMA_HOST, not to the host the plugin lists models
+-- from, so pass the configured host along.
+local function run_model_action(opts, model)
+  return wezterm.action.SpawnCommandInNewTab({
+    args = { opts.ollama_path, "run", model },
+    set_environment_variables = { OLLAMA_HOST = opts.host, OLLAMA_MODEL = model },
+  })
+end
+
 local function create_model_selector_action_internal(opts)
   return wezterm.action_callback(function(window, pane)
     local models = fetch_models(opts)
@@ -353,10 +378,7 @@ local function create_model_selector_action_internal(opts)
       fuzzy = true,
       action = wezterm.action_callback(function(inner_window, inner_pane, id)
         if id then
-          inner_window:perform_action(wezterm.action.SpawnCommandInNewTab({
-            args = { opts.ollama_path, "run", id },
-            set_environment_variables = { OLLAMA_MODEL = id },
-          }), inner_pane)
+          inner_window:perform_action(run_model_action(opts, id), inner_pane)
         end
       end),
     }), pane)
@@ -367,10 +389,7 @@ local function create_quick_chat_action_internal(opts)
   if not opts.default_model then
     return create_model_selector_action_internal(opts)
   end
-  return wezterm.action.SpawnCommandInNewTab({
-    args = { opts.ollama_path, "run", opts.default_model },
-    set_environment_variables = { OLLAMA_MODEL = opts.default_model },
-  })
+  return run_model_action(opts, opts.default_model)
 end
 
 local function mkdir_p(path)
@@ -423,11 +442,8 @@ local function create_session_picker_action_internal(opts)
       fuzzy = true,
       action = wezterm.action_callback(function(inner_window, inner_pane, _, label)
         local model = label and label:match("^([^_]+)")
-        if model then
-          inner_window:perform_action(wezterm.action.SpawnCommandInNewTab({
-            args = { opts.ollama_path, "run", model },
-            set_environment_variables = { OLLAMA_MODEL = model },
-          }), inner_pane)
+        if valid_model_name(model) then
+          inner_window:perform_action(run_model_action(opts, model), inner_pane)
         end
       end),
     }), pane)
