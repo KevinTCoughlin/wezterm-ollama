@@ -1,0 +1,29 @@
+#!/bin/sh
+# Run tests/test_http.lua against tests/fake_ollama.py with the real curl.
+set -eu
+
+LUA=${LUA:-lua}
+PYTHON=${PYTHON:-python3}
+cd "$(dirname "$0")/.."
+
+work=$(mktemp -d)
+server=
+cleanup() {
+  if [ -n "$server" ]; then kill "$server" 2>/dev/null || :; fi
+  rm -rf "$work"
+}
+trap cleanup EXIT INT TERM
+
+"$PYTHON" tests/fake_ollama.py >"$work/port" &
+server=$!
+tries=0
+while [ ! -s "$work/port" ]; do
+  tries=$((tries + 1))
+  if [ "$tries" -gt 50 ]; then
+    echo "fake Ollama server did not start" >&2
+    exit 1
+  fi
+  sleep 0.1
+done
+
+FAKE_OLLAMA="http://127.0.0.1:$(cat "$work/port")" TEST_TMPDIR="$work" "$LUA" tests/test_http.lua

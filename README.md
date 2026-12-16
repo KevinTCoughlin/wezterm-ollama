@@ -176,6 +176,9 @@ The API checks are synchronous, bounded to one or two seconds, and cached to
 avoid running a process on every status update. Set `update_interval` higher if
 the Ollama host is remote or slow.
 
+Tabs the plugin opens run `ollama run` with `OLLAMA_HOST` set to `host`, so a
+model picked from a remote server runs on that server.
+
 ## Troubleshooting
 
 ### Status shows "off" but Ollama is running
@@ -211,6 +214,7 @@ follow semantic versioning.
 
 ## Contributing
 
-Run `make check` before opening a pull request. If WezTerm is installed, run
+Run `make check` before opening a pull request (it needs `lua`, `luac`,
+`curl` and `python3`). If WezTerm is installed, run
 `make integration` to load the plugin with its real Lua API. Issues and PRs are
 welcome at [GitHub](https://github.com/KevinTCoughlin/wezterm-ollama).
