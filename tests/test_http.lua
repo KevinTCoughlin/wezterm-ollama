@@ -105,4 +105,21 @@ local closed = base:gsub(":%d+$", ":1")
 assert_equal(plugin.check_status({ host = closed, update_interval = 0 }), "stopped", "connection refused")
 assert(errors[#errors]:match("%(7%)"), "connection failure logged: " .. errors[#errors])
 
+-- With no host configured, OLLAMA_HOST (tests/http.sh sets it to the fake
+-- server's /ok case) replaces the default host; a host given to
+-- apply_to_config wins over it, and helpers called with partial options keep it.
+assert_equal(os.getenv("OLLAMA_HOST"), base:gsub("^http://", "") .. "/ok", "http.sh sets OLLAMA_HOST")
+s, m = plugin.check_status({ update_interval = 0 })
+assert_equal(s, "running", "OLLAMA_HOST server status")
+assert_equal(m, "llama3.2:latest", "OLLAMA_HOST loaded model")
+
+local no_keys = { select_model = false, quick_chat = false }
+plugin.apply_to_config({}, { host = base .. "/error", keys = no_keys })
+assert_equal(plugin.check_status({ update_interval = 0 }), "stopped", "configured host wins over OLLAMA_HOST")
+assert(errors[#errors]:match("returned error: 500"), "configured host was queried: " .. errors[#errors])
+
+plugin.apply_to_config({}, { host = base .. "/ok", keys = no_keys })
+assert_equal(#plugin.fetch_models({ cache_ttl = 0 }), 1, "partial options keep the configured host")
+assert_equal(#plugin.fetch_models({ host = base .. "/missing", cache_ttl = 0 }), 0, "a per-call host wins")
+
 print("all http tests passed")

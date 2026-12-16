@@ -26,4 +26,7 @@ while [ ! -s "$work/port" ]; do
   sleep 0.1
 done
 
-FAKE_OLLAMA="http://127.0.0.1:$(cat "$work/port")" TEST_TMPDIR="$work" "$LUA" tests/test_http.lua
+port=$(cat "$work/port")
+# OLLAMA_HOST in the scheme-less form the ollama CLI accepts.
+FAKE_OLLAMA="http://127.0.0.1:$port" OLLAMA_HOST="127.0.0.1:$port/ok" TEST_TMPDIR="$work" \
+  "$LUA" tests/test_http.lua

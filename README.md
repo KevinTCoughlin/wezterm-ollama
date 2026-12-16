@@ -49,7 +49,7 @@ return config
 ```lua
 ollama.apply_to_config(config, {
   -- Ollama API
-  host = "http://127.0.0.1:11434",  -- Ollama API URL
+  host = "http://127.0.0.1:11434",  -- Ollama API URL (default: OLLAMA_HOST if set, see below)
   ollama_path = nil,                 -- Auto-detected if nil
 
   -- Default model for quick chat (nil = opens model selector)
@@ -141,6 +141,26 @@ table.insert(config.keys, {
   action = ollama.create_quick_chat_action({ default_model = "deepseek-r1:7b" }),
 })
 ```
+
+### Option precedence
+
+Each helper (`create_*_action`, `get_status_elements`, `check_status`,
+`fetch_models`, ...) resolves its options in this order, highest first:
+
+1. The options passed to that call, such as
+   `create_quick_chat_action({ default_model = "deepseek-r1:7b" })`.
+2. The options given to `apply_to_config`, so a custom `host`, `ollama_path`
+   or `icon` set there carries over to helpers you bind yourself.
+3. For `host` only: `OLLAMA_HOST` from WezTerm's environment, read the way the
+   `ollama` CLI reads it (`gpu-box`, `gpu-box:11434`, `0.0.0.0`,
+   `https://ollama.example.com`). A value the plugin cannot use, such as a
+   non-HTTP scheme, is logged and ignored.
+4. The defaults (`M.defaults`).
+
+`colors` and `keys` merge per field at every level. `OLLAMA_HOST` is read from
+the environment WezTerm itself was started with. On macOS, WezTerm launched
+from the Dock or Finder does not see a value exported only in your shell
+profile; use `launchctl setenv OLLAMA_HOST ...` or set `host` explicitly.
 
 ## API Reference
 
