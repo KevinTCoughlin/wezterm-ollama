@@ -4,6 +4,36 @@
 local wezterm = require("wezterm")
 local M = {}
 
+-- The repository root, to find helpers/chat.py. require(), which
+-- wezterm.plugin.require uses, passes this file's path as the second chunk
+-- argument. WezTerm's Lua has no `debug` library, so wezterm.plugin.list()
+-- is the fallback there; debug.getinfo covers plain Lua (the tests).
+local function find_repo_dir(source)
+  if type(source) ~= "string" and type(debug) == "table" and debug.getinfo then
+    source = debug.getinfo(2, "S").source:gsub("^@", "")
+  end
+  if type(source) == "string" then
+    local dir = source:match("^(.*)[/\\]plugin[/\\][^/\\]*$")
+    if not dir and source:match("^plugin[/\\][^/\\]*$") then
+      dir = "." -- dofile("plugin/init.lua") from the repository root
+    end
+    if dir then
+      return dir
+    end
+  end
+  if type(wezterm.plugin) == "table" and type(wezterm.plugin.list) == "function" then
+    local ok, plugins = pcall(wezterm.plugin.list)
+    for _, plugin in ipairs(ok and type(plugins) == "table" and plugins or {}) do
+      if type(plugin) == "table" and type(plugin.url) == "string" and type(plugin.plugin_dir) == "string"
+          and plugin.url:find("wezterm%-ollama") then
+        return plugin.plugin_dir
+      end
+    end
+  end
+  return nil
+end
+local repo_dir = find_repo_dir(select(2, ...))
+
 M._VERSION = "1.0.0"
 M._LICENSE = "MIT"
 M._URL = "https://github.com/KevinTCoughlin/wezterm-ollama"
@@ -31,9 +61,42 @@ local function detect_ollama_path()
   return detected_ollama_path
 end
 
+local function is_windows()
+  return type(wezterm.target_triple) == "string" and wezterm.target_triple:find("windows") ~= nil
+end
+
+-- WezTerm started from a desktop or the Dock gets a short PATH, so look in
+-- the usual places first. Python from python.org or winget on Windows is
+-- "python"; "python3" there is often the Microsoft Store stub.
+local detected_python_path = nil
+local function detect_python_path()
+  if detected_python_path then
+    return detected_python_path
+  end
+  if is_windows() then
+    detected_python_path = "python"
+    return detected_python_path
+  end
+  for _, path in ipairs({ "/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3" }) do
+    local file = io.open(path, "r")
+    if file then
+      file:close()
+      detected_python_path = path
+      return path
+    end
+  end
+  detected_python_path = "python3"
+  return detected_python_path
+end
+
 local defaults = {
   host = "http://127.0.0.1:11434",
   ollama_path = nil,
+  -- Chats run in helpers/chat.py, which shows model output as plain text.
+  -- false: run `ollama run`, which passes the model's escape sequences
+  -- (OSC 52 clipboard writes, OSC 8 links, titles) to WezTerm.
+  safe_chat = true,
+  python_path = nil,
   update_interval = 15000,
   cache_ttl = 30,
   default_model = nil,
@@ -218,10 +281,17 @@ local function resolve_opts(user_opts, base)
 
   opts.host = normalize_host(opts.host)
   opts.ollama_path = opts.ollama_path or detect_ollama_path()
+  opts.python_path = opts.python_path or detect_python_path()
   opts.sessions_dir = expand_home(opts.sessions_dir)
 
   if type(opts.ollama_path) ~= "string" or opts.ollama_path == "" then
     error("wezterm-ollama: ollama_path must be a non-empty string")
+  end
+  if type(opts.safe_chat) ~= "boolean" then
+    error("wezterm-ollama: safe_chat must be true or false")
+  end
+  if type(opts.python_path) ~= "string" or opts.python_path == "" then
+    error("wezterm-ollama: python_path must be a non-empty string")
   end
   if type(opts.cache_ttl) ~= "number" or opts.cache_ttl < 0 then
     error("wezterm-ollama: cache_ttl must be a non-negative number")
@@ -442,12 +512,36 @@ local function format_size(bytes)
   return string.format("%.0fMB", bytes / (1024 * 1024))
 end
 
--- `ollama run` talks to OLLAMA_HOST, not to the host the plugin lists models
--- from, so pass the configured host along.
+local function chat_script()
+  return repo_dir and (repo_dir .. "/helpers/chat.py") or nil
+end
+
+-- A chat tab for `model` on the configured host. By default it runs
+-- helpers/chat.py, which strips every escape sequence and control character
+-- from what the model sends, so a model cannot set the clipboard (OSC 52),
+-- plant a link (OSC 8), retitle the tab or fake a paste. WezTerm has no
+-- per-pane setting that refuses those. With safe_chat = false it runs
+-- `ollama run`, which talks to OLLAMA_HOST, not to the host the plugin lists
+-- models from, so the configured host is passed along either way.
 local function run_model_action(opts, model)
+  local env = { OLLAMA_HOST = opts.host, OLLAMA_MODEL = model }
+  if not opts.safe_chat then
+    return wezterm.action.SpawnCommandInNewTab({
+      args = { opts.ollama_path, "run", model },
+      set_environment_variables = env,
+    })
+  end
+  local script = chat_script()
+  if not script then
+    return wezterm.action_callback(function(window)
+      wezterm.log_error("wezterm-ollama: cannot find helpers/chat.py; set safe_chat = false to use `ollama run`")
+      window:toast_notification("Ollama", "Chat helper not found. See the WezTerm debug overlay.", nil, 3000)
+    end)
+  end
+  -- -I: ignore PYTHON* variables, the user site and the current directory.
   return wezterm.action.SpawnCommandInNewTab({
-    args = { opts.ollama_path, "run", model },
-    set_environment_variables = { OLLAMA_HOST = opts.host, OLLAMA_MODEL = model },
+    args = { opts.python_path, "-I", script, "--host", opts.host, "--", model },
+    set_environment_variables = env,
   })
 end
 
