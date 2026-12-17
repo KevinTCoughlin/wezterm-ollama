@@ -112,6 +112,7 @@ end)
 | Display | Meaning |
 |---------|---------|
 | `🦙 ● llama3.2` | Server running, model loaded |
+| `🦙 ● llama3.2 +1` | Server running, one more model loaded |
 | `🦙 ● idle` | Server running, no model loaded |
 | `🦙 ○ off` | Server not running |
 
@@ -157,7 +158,9 @@ Each helper (`create_*_action`, `get_status_elements`, `check_status`,
    non-HTTP scheme, is logged and ignored.
 4. The defaults (`M.defaults`).
 
-`colors` and `keys` merge per field at every level. `OLLAMA_HOST` is read from
+`colors` and `keys` merge per field at every level. Call `apply_to_config`
+before building your own bindings: a helper called earlier cannot see its
+options. `OLLAMA_HOST` is read from
 the environment WezTerm itself was started with. On macOS, WezTerm launched
 from the Dock or Finder does not see a value exported only in your shell
 profile; use `launchctl setenv OLLAMA_HOST ...` or set `host` explicitly.
@@ -173,7 +176,7 @@ profile; use `launchctl setenv OLLAMA_HOST ...` or set `host` explicitly.
 | `get_datetime_elements(opts)` | Get smart datetime elements |
 | `create_model_selector_action(opts)` | Create model selector action |
 | `create_quick_chat_action(opts)` | Create quick chat action |
-| `check_status(opts)` | Check Ollama server status |
+| `check_status(opts)` | Check Ollama server status: `"running"` or `"stopped"`, the first loaded model, and how many more are loaded |
 | `fetch_models(opts)` | Fetch available models |
 | `smart_datetime()` | Get formatted date/time string |
 
@@ -198,6 +201,12 @@ the Ollama host is remote or slow.
 
 Tabs the plugin opens run `ollama run` with `OLLAMA_HOST` set to `host`, so a
 model picked from a remote server runs on that server.
+
+Model names and details from the server are shown in the status bar and the
+selector, where WezTerm interprets escape sequences, so names with control
+characters or invalid UTF-8 are skipped. What `ollama run` prints in its tab,
+model output included, goes to the terminal unfiltered, as in any shell. Only
+point `host` at servers you trust, preferably over `https://`.
 
 ## Troubleshooting
 

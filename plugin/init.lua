@@ -8,7 +8,12 @@ M._VERSION = "1.0.0"
 M._LICENSE = "MIT"
 M._URL = "https://github.com/KevinTCoughlin/wezterm-ollama"
 
+local detected_ollama_path = nil
+
 local function detect_ollama_path()
+  if detected_ollama_path then
+    return detected_ollama_path
+  end
   local paths = {
     "/opt/homebrew/bin/ollama",
     "/usr/local/bin/ollama",
@@ -18,10 +23,12 @@ local function detect_ollama_path()
     local file = io.open(path, "r")
     if file then
       file:close()
+      detected_ollama_path = path
       return path
     end
   end
-  return "ollama"
+  detected_ollama_path = "ollama"
+  return detected_ollama_path
 end
 
 local defaults = {
@@ -48,15 +55,33 @@ local defaults = {
   icon = "🦙",
 }
 
+-- Caches, keyed by host, so a bar that shows two hosts (or a helper pointed at
+-- another one) does not turn every check into a request.
 local state = {
-  models = {},
-  models_updated = 0,
-  models_host = nil,
-  server_status = "unknown",
-  loaded_model = nil,
-  last_check = 0,
-  status_host = nil,
+  models = {}, -- host -> { at = os.time(), list = { ... } }
+  status = {}, -- host -> { at = os.time(), status = "running"|"stopped", model = name|nil, others = n }
 }
+local warned_env_host = nil
+
+-- True when `interval` seconds have passed since `since`, or it never ran. A
+-- clock that stepped back counts as due too; otherwise the difference stays
+-- negative, and the cache "fresh", until the clock catches up.
+local function due(since, now, interval)
+  return not since or now < since or now - since >= interval
+end
+
+-- Text from the Ollama server (model names, parameter sizes) and file names
+-- from sessions_dir end up in the status bar and in InputSelector labels, and
+-- WezTerm reads escape sequences in both. A server, or anyone between it and
+-- WezTerm on plain http, could otherwise recolour or rewrite the bar, so text
+-- with C0/C1 controls, unterminated bidi overrides or invalid UTF-8 is unsafe.
+local function unsafe_text(value)
+  return not utf8.len(value)
+    or value:find("[\0-\31\127]") ~= nil
+    or value:find("\194[\128-\159]") ~= nil
+    or value:find("\226\128[\170-\174]") ~= nil
+    or value:find("\226\129[\166-\169]") ~= nil
+end
 
 local function copy_table(value)
   local result = {}
@@ -94,9 +119,9 @@ local function expand_home(path)
 end
 
 -- Model names reach `ollama run` as an argument, so one starting with "-"
--- would be read as a flag.
+-- would be read as a flag. They are also shown, so they must be safe text.
 local function valid_model_name(name)
-  return type(name) == "string" and name ~= "" and name:sub(1, 1) ~= "-"
+  return type(name) == "string" and name ~= "" and name:sub(1, 1) ~= "-" and not unsafe_text(name)
 end
 
 -- OLLAMA_HOST as the ollama CLI reads it (envconfig.Host): optional quotes,
@@ -125,19 +150,29 @@ local function host_from_env(value)
   end
 
   local hostport, path = rest:match("^([^/]*)(.*)$")
+  -- net.SplitHostPort: "[v6]:port" or "host:port" with exactly one colon.
   local host, port
   if hostport:sub(1, 1) == "[" then
-    host, port = hostport:match("^(%[[^%]]*%]):?([^:]*)$")
-  elseif select(2, hostport:gsub(":", "")) > 1 then
-    host, port = "[" .. hostport .. "]", "" -- bare IPv6 address
+    host, port = hostport:match("^%[([^%[%]]*)%]:([^%[%]]*)$")
   else
-    host, port = hostport:match("^([^:]*):?(.*)$")
+    host, port = hostport:match("^([^:%[%]]*):([^:%[%]]*)$")
   end
   if not host then
-    host, port = hostport, ""
+    -- No port, or not splittable: like the CLI, take an IP address with any
+    -- stray brackets trimmed ("[::1", "::1]"), else the whole value.
+    port = ""
+    local trimmed = hostport:gsub("^[%[%]]+", ""):gsub("[%[%]]+$", "")
+    if trimmed:match("^[%x:.]+$") and (trimmed:find(":") or trimmed:match("^%d+%.%d+%.%d+%.%d+$")) then
+      host = trimmed
+    else
+      host = hostport
+    end
   end
   if host == "" then
     host = "127.0.0.1"
+  end
+  if host:find(":") then
+    host = "[" .. host .. "]" -- net.JoinHostPort
   end
   local port_number = port:match("^%d+$") and tonumber(port)
   if not port_number or port_number > 65535 then
@@ -159,10 +194,14 @@ local function resolve_opts(user_opts, base)
     local env_host = host_from_env(os.getenv("OLLAMA_HOST"))
     if env_host then
       local ok, normalized = pcall(normalize_host, env_host)
+      local raw = tostring(os.getenv("OLLAMA_HOST"))
       if ok then
         opts.host = normalized
-      else
-        wezterm.log_error("wezterm-ollama: ignoring OLLAMA_HOST=" .. tostring(os.getenv("OLLAMA_HOST"))
+      elseif warned_env_host ~= raw then
+        -- Helpers called without apply_to_config resolve options on every
+        -- status tick; say it once, not every tick.
+        warned_env_host = raw
+        wezterm.log_error("wezterm-ollama: ignoring OLLAMA_HOST=" .. raw
           .. ": " .. tostring(normalized):gsub("^.-wezterm%-ollama: ", ""))
       end
     end
@@ -231,6 +270,8 @@ local function request_json(opts, path, timeout_seconds)
     "--fail",
     "--silent",
     "--show-error",
+    -- The URL is the configured host, not a pattern: no {a,b} or [1-3] expansion.
+    "--globoff",
     "--connect-timeout",
     tostring(timeout_seconds),
     "--max-time",
@@ -270,7 +311,8 @@ local function parse_model_info(response)
         table.insert(models, {
           name = name,
           size = type(model.size) == "number" and model.size or 0,
-          params = type(details.parameter_size) == "string" and details.parameter_size or "",
+          params = type(details.parameter_size) == "string" and not unsafe_text(details.parameter_size)
+            and details.parameter_size or "",
         })
       end
     end
@@ -299,43 +341,38 @@ end
 
 local function fetch_models(opts)
   local now = os.time()
-  if state.models_host == opts.host
-      and now - state.models_updated < opts.cache_ttl
-      and #state.models > 0 then
-    return state.models
+  local cached = state.models[opts.host]
+  if cached and #cached.list > 0 and not due(cached.at, now, opts.cache_ttl) then
+    return cached.list
   end
 
   local response = request_json(opts, "/api/tags", 2)
   local models = response and parse_model_info(response) or nil
   if not models then
+    state.models[opts.host] = nil
     return {}
   end
-  state.models = models
-  state.models_updated = now
-  state.models_host = opts.host
-  return state.models
+  state.models[opts.host] = { at = now, list = models }
+  return models
 end
 
 local function check_server_status(opts)
   local now = os.time()
   local interval_seconds = math.max(1, math.ceil(opts.update_interval / 1000))
-  if state.status_host == opts.host and now - state.last_check < interval_seconds then
-    return state.server_status, state.loaded_model
+  local cached = state.status[opts.host]
+  if cached and not due(cached.at, now, interval_seconds) then
+    return cached.status, cached.model, cached.others
   end
 
   local response = request_json(opts, "/api/ps", 1)
   local running = response and parse_running_models(response) or nil
-  state.last_check = now
-  state.status_host = opts.host
-
   if not running then
-    state.server_status = "stopped"
-    state.loaded_model = nil
+    cached = { at = now, status = "stopped", others = 0 }
   else
-    state.server_status = "running"
-    state.loaded_model = running[1]
+    cached = { at = now, status = "running", model = running[1], others = math.max(0, #running - 1) }
   end
-  return state.server_status, state.loaded_model
+  state.status[opts.host] = cached
+  return cached.status, cached.model, cached.others
 end
 
 local function smart_datetime()
@@ -358,7 +395,7 @@ end
 function M.get_status_elements(user_opts)
   local opts = user_opts and resolve_opts(user_opts, resolved_opts) or resolved_opts or resolve_opts()
   local elements = {}
-  local status, model = check_server_status(opts)
+  local status, model, others = check_server_status(opts)
 
   table.insert(elements, { Foreground = { Color = opts.colors.model } })
   table.insert(elements, { Text = opts.icon .. " " })
@@ -368,6 +405,11 @@ function M.get_status_elements(user_opts)
     if model then
       table.insert(elements, { Foreground = { Color = opts.colors.model } })
       table.insert(elements, { Text = display_name(model) })
+      if others > 0 then
+        -- More models loaded at once (OLLAMA_MAX_LOADED_MODELS).
+        table.insert(elements, { Foreground = { Color = opts.colors.separator } })
+        table.insert(elements, { Text = " +" .. others })
+      end
     else
       table.insert(elements, { Foreground = { Color = opts.colors.separator } })
       table.insert(elements, { Text = "idle" })
@@ -476,7 +518,7 @@ local function create_session_picker_action_internal(opts)
     if success and output then
       for line in output:gmatch("[^\n]+") do
         local filename = line:match("([^/]+)%.json$")
-        if filename then
+        if filename and not unsafe_text(filename) then
           table.insert(sessions, { path = line, name = filename })
         end
       end

@@ -100,6 +100,9 @@ assert(errors[#errors]:match("%(28%)"), "timeout logged: " .. errors[#errors])
 assert_equal(#models("huge"), 0, "oversized response")
 assert(errors[#errors]:match("%(63%)"), "size limit logged: " .. errors[#errors])
 
+-- The host is a literal URL: curl must not expand {x} as a glob.
+assert_equal(status("brace{x}"), "running", "braces in the host path reach the server literally")
+
 -- Nothing listening.
 local closed = base:gsub(":%d+$", ":1")
 assert_equal(plugin.check_status({ host = closed, update_interval = 0 }), "stopped", "connection refused")
