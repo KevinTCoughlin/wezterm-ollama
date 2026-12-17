@@ -32,6 +32,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         try:
             if case == "ok":
                 self.send(200, TAGS if rest == "api/tags" else PS)
+            elif case in ("brace{x}", "brace%7Bx%7D"):
+                # Reached only when curl takes the URL literally (--globoff);
+                # globbing would turn "{x}" into "x" and ask for /bracex.
+                self.send(200, TAGS if rest == "api/tags" else PS)
             elif case == "error":
                 self.send(500, b'{"error":"llama runner process has terminated"}')
             elif case == "error200":

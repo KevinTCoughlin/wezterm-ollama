@@ -1,4 +1,5 @@
 local responses = {}
+local random_response = nil -- what json_parse returns for "random" (property test)
 local calls = {}
 local errors = {}
 local unexpected = {}
@@ -50,6 +51,23 @@ function wezterm.json_parse(value)
     return { models = { { name = "--insecure" }, { name = "", model = "-h" }, { name = "qwen3:8b" } } }
   elseif value == "wrong-shape" then
     return { message = "not an Ollama model response" }
+  elseif value == "several" then
+    return { models = { { name = "llama3.2:latest" }, { name = "gemma:2b" }, { name = "-bad" }, { name = "qwen3:8b" } } }
+  elseif value == "hostile" then
+    -- What json_parse makes of "\u001b", "\u009b", "\u202e" escapes in a
+    -- server's answer, plus raw invalid UTF-8.
+    return {
+      models = {
+        { name = "\27]52;c;cHduZWQ=\7llama:latest" },
+        { name = "llama\27[2J:latest", details = { parameter_size = "3B" } },
+        { name = "qwen\194\155" .. "31m:8b" },
+        { name = "gemma\226\128\174:2b" },
+        { name = "bad\255utf8" },
+        { name = "phi3:mini", size = 1073741824, details = { parameter_size = "\27[31m3.8B" } },
+      },
+    }
+  elseif value == "random" then
+    return random_response
   end
   error("invalid JSON")
 end
@@ -508,6 +526,210 @@ do
   assert_equal(#errors, errors_before + 1, "unusable OLLAMA_HOST is logged")
   assert(errors[#errors]:match("ignoring OLLAMA_HOST=unix:///run/ollama.sock: host must use http"),
     "OLLAMA_HOST error: " .. errors[#errors])
+  fake_env.OLLAMA_HOST = nil
+end
+
+-- Several loaded models: the first is named, the rest counted.
+do
+  enqueue(true, "several", "")
+  local several = plugin.get_status_elements({ host = "http://127.0.3.9:11434", update_interval = 0 })
+  assert_equal(several[#several - 2].Text, "llama3.2", "first loaded model named")
+  assert_equal(several[#several].Text, " +2", "other loaded models counted, invalid names skipped")
+  local _, first_model, others = plugin.check_status({ host = "http://127.0.3.9:11434", update_interval = 60000 })
+  assert_equal(first_model, "llama3.2:latest", "check_status still returns the first model")
+  assert_equal(others, 2, "check_status returns how many more are loaded")
+end
+
+-- Escape sequences in what the server returns (security). Model names and
+-- parameter sizes reach the status bar and the selector's labels, and WezTerm
+-- interprets escapes in both: OSC 52 would write the clipboard, CSI could
+-- recolour or rewrite the bar. Unsafe names are dropped, unsafe details blanked.
+local function is_safe(text)
+  return utf8.len(text) ~= nil and not text:find("[\0-\31\127]") and not text:find("\194[\128-\159]")
+    and not text:find("\226\128[\170-\174]") and not text:find("\226\129[\166-\169]")
+end
+do
+  enqueue(true, "hostile", "")
+  local hostile_window = fake_window()
+  plugin.create_model_selector_action({ host = "http://127.0.3.1:11434", cache_ttl = 0 })(hostile_window, "pane")
+  local hostile_choices = hostile_window.performed[1].action.options.choices
+  assert_equal(#hostile_choices, 1, "only the safe model name is offered")
+  assert_equal(hostile_choices[1].id, "phi3:mini", "safe model kept")
+  assert_equal(hostile_choices[1].label, "phi3:mini (1.0GB)", "unsafe parameter size is blanked")
+
+  enqueue(true, "hostile", "")
+  local hostile_status = plugin.get_status_elements({ host = "http://127.0.3.2:11434", update_interval = 0 })
+  for _, element in ipairs(hostile_status) do
+    if element.Text then
+      assert(is_safe(element.Text), string.format("status text must be safe: %q", element.Text))
+    end
+  end
+  assert_equal(hostile_status[#hostile_status].Text, "phi3", "status shows the first safe running model")
+
+  enqueue(true, "/s/llama\27]52;c;eA==\7_2026-12-01.json\n/s/qwen3:8b_2026-12-02.json\n", "")
+  local session_window = fake_window()
+  plugin.create_session_picker_action({ save_sessions = true, sessions_dir = "/s" })(session_window, "pane")
+  local session_list = session_window.performed[1].action.options.choices
+  assert_equal(#session_list, 1, "a session file name with escapes is not listed")
+  assert_equal(session_list[1].label, "qwen3:8b_2026-12-02", "the safe session is listed")
+
+  ok, message = pcall(plugin.create_quick_chat_action, { default_model = "llama\27[31m" })
+  assert_equal(ok, false, "a default_model with escapes is rejected")
+end
+
+-- curl must take the host literally: no {a,b} or [1-3] URL globbing.
+do
+  enqueue(true, "idle", "")
+  plugin.check_status({ host = "http://127.0.3.3:11434", update_interval = 0 })
+  local argv = " " .. table.concat(calls[#calls], " ") .. " "
+  assert(argv:find(" --globoff ", 1, true), "curl runs with --globoff: " .. argv)
+end
+
+-- Status and model caches are per host: a bar showing two hosts, or a helper
+-- pointed at another host, must not make every check a request.
+do
+  local host_a = { host = "http://127.0.3.4:11434", update_interval = 60000, cache_ttl = 3600 }
+  local host_b = { host = "http://127.0.3.5:11434", update_interval = 60000, cache_ttl = 3600 }
+  enqueue(true, "running", "")
+  enqueue(true, "idle", "")
+  local before = #calls
+  for _ = 1, 3 do
+    assert_equal(select(2, plugin.check_status(host_a)), "llama3.2:latest", "host A status")
+    assert_equal(select(2, plugin.check_status(host_b)), nil, "host B status")
+  end
+  assert_equal(#calls, before + 2, "alternating hosts: one status request each")
+  enqueue(true, "tags", "")
+  enqueue(true, "tags", "")
+  before = #calls
+  for _ = 1, 3 do
+    plugin.fetch_models(host_a)
+    plugin.fetch_models(host_b)
+  end
+  assert_equal(#calls, before + 2, "alternating hosts: one model request each")
+end
+
+-- A wall clock that steps back (NTP, a restored VM) must not keep a cached
+-- status or model list until it catches up.
+do
+  local real_time = os.time
+  local fake_now = real_time()
+  os.time = function(t) if t then return real_time(t) end return fake_now end -- luacheck: ignore
+  local opts = { host = "http://127.0.3.6:11434", update_interval = 60000, cache_ttl = 60 }
+  enqueue(true, "running", "")
+  plugin.check_status(opts)
+  enqueue(true, "tags", "")
+  plugin.fetch_models(opts)
+  fake_now = fake_now - 3600
+  enqueue(true, "idle", "")
+  local _, after_step = plugin.check_status(opts)
+  assert_equal(after_step, nil, "status is checked again after the clock steps back")
+  enqueue(true, "dash-names", "")
+  assert_equal(#plugin.fetch_models(opts), 1, "models are fetched again after the clock steps back")
+  os.time = real_time -- luacheck: ignore
+end
+
+-- OLLAMA_HOST with stray brackets, as the CLI reads it.
+do
+  for _, case in ipairs({
+    { "[::1", "http://[::1]:11434" },
+    { "::1]", "http://[::1]:11434" },
+    { "[::1]", "http://[::1]:11434" },
+    { "[gpu-box]:1", "http://gpu-box:1" },
+    { "fe80::1%eth0", "http://[fe80::1%eth0]:11434" },
+    { "gpu-box:", "http://gpu-box:11434" },
+    { "gpu-box/", "http://gpu-box:11434" },
+    { "http://[::1]:8080/", "http://[::1]:8080" },
+  }) do
+    fake_env.OLLAMA_HOST = case[1]
+    local chat = dofile("plugin/init.lua").create_quick_chat_action({ default_model = "gemma:2b" })
+    assert_equal(chat.options.set_environment_variables.OLLAMA_HOST, case[2], "OLLAMA_HOST=" .. case[1])
+  end
+
+  -- Without apply_to_config every status tick resolves options again: an
+  -- unusable OLLAMA_HOST is logged once, not on every tick.
+  fake_env.OLLAMA_HOST = "unix:///run/ollama.sock"
+  local fresh = dofile("plugin/init.lua")
+  local errors_before = #errors
+  for _ = 1, 3 do
+    enqueue(true, "idle", "")
+    fresh.get_status_elements({ update_interval = 0 })
+  end
+  assert_equal(#errors, errors_before + 1, "an unusable OLLAMA_HOST is logged once")
+  fake_env.OLLAMA_HOST = nil
+end
+
+-- Seeded property tests. TEST_SEED reproduces a failure.
+do
+  local seed = tonumber(os.getenv("TEST_SEED")) or 20261216
+  math.randomseed(seed)
+  local pieces = {
+    "a", "llama3.2", ":", ":latest", "/", "-", "_", " ", "\27", "\27]52;c;", "\7", "\27[", "\0", "\n",
+    "\127", "\194\155", "\194", "\255", "\192\155", "\237\160\128", "\226\128\174", "\226\129\166", "é",
+    "東京", "🦙", "[", "]", "%", "http://", "https://", "'", "\"", "::1", "0.0.0.0", "?", "@",
+  }
+  local function random_string(count)
+    local parts = {}
+    for _ = 1, math.random(0, count) do parts[#parts + 1] = pieces[math.random(#pieces)] end
+    return table.concat(parts)
+  end
+  local function random_value(depth)
+    local kind = math.random(depth > 2 and 4 or 6)
+    if kind == 1 then return random_string(8)
+    elseif kind == 2 then return math.random(-5, 5) * 10 ^ math.random(0, 12)
+    elseif kind == 3 then return math.random() < 0.5
+    elseif kind == 4 then return nil
+    end
+    local value = {}
+    for _ = 1, math.random(0, 4) do value[#value + 1] = random_value(depth + 1) end
+    for _, key in ipairs({ "name", "model", "size", "details", "parameter_size", "models" }) do
+      if math.random() < 0.4 then value[key] = random_value(depth + 1) end
+    end
+    return value
+  end
+  local function random_response_table()
+    local models = {}
+    for _ = 1, math.random(0, 5) do
+      local model = random_value(1)
+      if type(model) == "table" and math.random() < 0.7 then model.name = random_string(6) end
+      models[#models + 1] = model
+    end
+    return math.random() < 0.9 and { models = models } or random_value(0)
+  end
+
+  -- Whatever the server sends, nothing raises and everything shown is safe.
+  for iteration = 1, 300 do
+    local where = string.format("seed %d, iteration %d", seed, iteration)
+    random_response = random_response_table()
+    local host = "http://127.0.4." .. iteration % 250 .. ":11434"
+    enqueue(true, "random", "")
+    local ok_status, shown = pcall(plugin.get_status_elements, { host = host, update_interval = 0 })
+    assert(ok_status, where .. ": status raised " .. tostring(shown))
+    for _, element in ipairs(shown) do
+      if element.Text then assert(is_safe(element.Text), where .. string.format(": unsafe status %q", element.Text)) end
+    end
+    enqueue(true, "random", "")
+    local picker_window = fake_window()
+    local ok_picker, picker_err = pcall(plugin.create_model_selector_action({ host = host, cache_ttl = 0 }),
+      picker_window, "pane")
+    assert(ok_picker, where .. ": selector raised " .. tostring(picker_err))
+    if picker_window.performed[1] then
+      for _, choice in ipairs(picker_window.performed[1].action.options.choices) do
+        assert(is_safe(choice.label), where .. string.format(": unsafe label %q", choice.label))
+        assert(choice.id:sub(1, 1) ~= "-", where .. ": flag-like model id")
+      end
+    end
+  end
+
+  -- Whatever OLLAMA_HOST holds, apply_to_config does not raise and the host
+  -- is an http(s) URL with a hostname.
+  for iteration = 1, 500 do
+    fake_env.OLLAMA_HOST = random_string(10)
+    local ok_apply, applied_opts = pcall(dofile("plugin/init.lua").apply_to_config, {},
+      { keys = { select_model = false, quick_chat = false } })
+    local where = string.format("seed %d, iteration %d, OLLAMA_HOST %q", seed, iteration, fake_env.OLLAMA_HOST)
+    assert(ok_apply, where .. ": raised " .. tostring(applied_opts))
+    assert(applied_opts.host:match("^https?://[^/]"), where .. ": host " .. applied_opts.host)
+  end
   fake_env.OLLAMA_HOST = nil
 end
 

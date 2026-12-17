@@ -5,6 +5,21 @@ All notable changes to this project are documented here. The project follows
 
 ## Unreleased
 
+### Added
+
+- With more than one model loaded, the status bar shows the first and a count
+  of the rest (`🦙 ● llama3.2 +1`). `check_status` returns that count as a
+  third value.
+
+### Security
+
+- Model names and parameter sizes from the server, and session file names, are
+  shown in the status bar and in InputSelector labels, and WezTerm interprets
+  escape sequences in both. A model name holding C0/C1 controls (ESC, OSC 52,
+  CSI), an unterminated bidi override or invalid UTF-8 is now dropped like a
+  flag-like name, an unsafe parameter size is left out of the label, and such
+  session files are not listed. `default_model` is checked the same way.
+
 ### Changed
 
 - **Behaviour change:** when neither the call nor `apply_to_config` sets
@@ -13,6 +28,16 @@ All notable changes to this project are documented here. The project follows
   value is logged and ignored. `M.defaults.host` is unchanged.
 
 ### Fixed
+
+- curl runs with `--globoff`, so a host whose path holds `{}` or `[]` is
+  requested as written instead of being expanded into several requests.
+- `OLLAMA_HOST` with a stray bracket (`[::1`, `::1]`) is read as the CLI reads
+  it, `http://[::1]:11434`, instead of becoming a malformed URL.
+- An unusable `OLLAMA_HOST` is logged once rather than on every status tick
+  when the helpers are used without `apply_to_config`.
+- The status and model caches are kept per host, so a bar that shows two
+  hosts no longer sends a request on every tick, and a clock that steps back
+  no longer keeps a cached answer until it catches up.
 
 - `create_model_selector_action(opts)`, `create_quick_chat_action(opts)`,
   `create_session_picker_action(opts)`, `get_status_elements(opts)`,
