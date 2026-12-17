@@ -210,10 +210,62 @@ assert_equal(#models, 0, "wrong response shape")
 local action = plugin.create_quick_chat_action({
   default_model = "gemma:2b",
   ollama_path = "/custom/ollama",
+  safe_chat = false,
 })
 assert_equal(action.kind, "SpawnCommandInNewTab", "quick chat action")
-assert_equal(action.options.args[1], "/custom/ollama", "custom executable")
-assert_equal(action.options.args[3], "gemma:2b", "custom default model")
+assert_equal(table.concat(action.options.args, " "), "/custom/ollama run gemma:2b",
+  "safe_chat = false runs ollama run")
+
+-- By default a chat runs helpers/chat.py, which shows the model's output as
+-- plain text, on the configured host.
+action = plugin.create_quick_chat_action({
+  default_model = "gemma:2b",
+  host = "http://gpu-box:11434/",
+  ollama_path = "/custom/ollama",
+  python_path = "/custom/python3",
+})
+assert_equal(action.kind, "SpawnCommandInNewTab", "safe quick chat action")
+assert_equal(table.concat(action.options.args, " "),
+  "/custom/python3 -I ./helpers/chat.py --host http://gpu-box:11434 -- gemma:2b", "safe chat command")
+assert_equal(action.options.set_environment_variables.OLLAMA_HOST, "http://gpu-box:11434", "safe chat OLLAMA_HOST")
+assert_equal(action.options.set_environment_variables.OLLAMA_MODEL, "gemma:2b", "safe chat OLLAMA_MODEL")
+assert(io.open(action.options.args[3], "r"), "the chat helper exists at " .. action.options.args[3]):close()
+assert_equal(plugin.defaults.safe_chat, true, "safe chat is the default")
+
+-- Under WezTerm, require() passes the file's path; the helper is found from it.
+do
+  local loaded = assert(loadfile("plugin/init.lua"))("wezterm", "/plugins/wezterm-ollama/plugin/init.lua")
+  local chat = loaded.create_quick_chat_action({ default_model = "m", python_path = "/py" })
+  assert_equal(chat.options.args[3], "/plugins/wezterm-ollama/helpers/chat.py", "helper found from the chunk path")
+  loaded = assert(loadfile("plugin/init.lua"))("wezterm", "C:\\plugins\\wezterm-ollama\\plugin\\init.lua")
+  chat = loaded.create_quick_chat_action({ default_model = "m", python_path = "python" })
+  assert_equal(chat.options.args[3], "C:\\plugins\\wezterm-ollama/helpers/chat.py", "helper found from a Windows path")
+
+  -- No path and no debug library (WezTerm via dofile): wezterm.plugin.list.
+  local saved_debug = debug
+  debug = nil -- luacheck: ignore
+  wezterm.plugin = { list = function()
+    return { { url = "https://github.com/other/thing", plugin_dir = "/p/other" },
+             { url = "https://github.com/KevinTCoughlin/wezterm-ollama", plugin_dir = "/p/ollama" } }
+  end }
+  loaded = dofile("plugin/init.lua")
+  chat = loaded.create_quick_chat_action({ default_model = "m", python_path = "/py" })
+  assert_equal(chat.options.args[3], "/p/ollama/helpers/chat.py", "helper found through wezterm.plugin.list")
+
+  -- Not found at all: the chat does not fall back to `ollama run`; it says why.
+  wezterm.plugin = nil
+  loaded = dofile("plugin/init.lua")
+  debug = saved_debug -- luacheck: ignore
+  chat = loaded.create_quick_chat_action({ default_model = "m" })
+  assert_equal(type(chat), "function", "no helper: a callback, not a spawn")
+  local errors_before = #errors
+  local toasts = {}
+  chat({ toast_notification = function(_, title, message) table.insert(toasts, title .. ": " .. message) end })
+  assert_equal(#toasts, 1, "no helper: a toast")
+  assert(errors[errors_before + 1]:match("cannot find helpers/chat.py"), "no helper: logged")
+end
+assert(type(plugin.apply_to_config({}, { keys = { select_model = false, quick_chat = false } }).python_path)
+  == "string", "a python path is detected")
 
 local config = {}
 local options = plugin.apply_to_config(config, {
@@ -245,6 +297,10 @@ local invalid_options = {
   { { keys = "i" }, "keys and colors must be tables" },
   { { colors = false }, "keys and colors must be tables" },
   { { ollama_path = "" }, "ollama_path must be a non%-empty string" },
+  { { safe_chat = "yes" }, "safe_chat must be true or false" },
+  { { safe_chat = 0 }, "safe_chat must be true or false" },
+  { { python_path = "" }, "python_path must be a non%-empty string" },
+  { { python_path = 3 }, "python_path must be a non%-empty string" },
   { { sessions_dir = "-rf" }, "sessions_dir must be a non%-empty path" },
   { { host = 11434 }, "host must be a non%-empty HTTP%(S%) URL" },
 }
@@ -305,6 +361,7 @@ local selector = plugin.create_model_selector_action({
   host = "http://127.0.2.6:11434",
   cache_ttl = 0,
   ollama_path = "/opt/ollama",
+  python_path = "/opt/python3",
 })
 local window = fake_window()
 selector(window, "pane-1")
@@ -321,7 +378,8 @@ assert_equal(#inner.performed, 0, "cancelling the selector does nothing")
 picker.options.action(inner, "pane-2", "gemma:2b")
 local spawned = inner.performed[1].action
 assert_equal(spawned.kind, "SpawnCommandInNewTab", "choosing a model opens a tab")
-assert_equal(table.concat(spawned.options.args, " "), "/opt/ollama run gemma:2b", "tab runs the model")
+assert_equal(table.concat(spawned.options.args, " "),
+  "/opt/python3 -I ./helpers/chat.py --host http://127.0.2.6:11434 -- gemma:2b", "tab runs the model")
 assert_equal(spawned.options.set_environment_variables.OLLAMA_MODEL, "gemma:2b", "tab gets OLLAMA_MODEL")
 
 enqueue(false, "", "connection refused\n")
@@ -356,7 +414,8 @@ assert_equal(session_choices[1].id, "/s/llama3.2:latest_2026-12-25.json", "sessi
 
 inner = fake_window()
 window.performed[1].action.options.action(inner, "pane", session_choices[1].id, session_choices[1].label)
-assert_equal(inner.performed[1].action.options.args[3], "llama3.2:latest", "resume runs the session's model")
+local resume_args = inner.performed[1].action.options.args
+assert_equal(resume_args[#resume_args], "llama3.2:latest", "resume runs the session's model")
 
 enqueue(false, "", "find: '/s': No such file or directory\n")
 window = fake_window()
@@ -424,7 +483,7 @@ assert(bounded:match("%-%-max%-filesize %d+"), "curl bounds the response size: "
 do
   local fresh = dofile("plugin/init.lua")
   fresh.apply_to_config({}, {
-    host = "http://cfg-box:11434/", ollama_path = "/cfg/ollama", icon = "L",
+    host = "http://cfg-box:11434/", ollama_path = "/cfg/ollama", python_path = "/cfg/python", icon = "L",
     colors = { model = "#000001" }, keys = { select_model = false, quick_chat = false },
   })
 
@@ -432,6 +491,8 @@ do
   local chat = fresh.create_quick_chat_action({ default_model = "gemma:2b" })
   assert_equal(chat.options.set_environment_variables.OLLAMA_HOST, "http://cfg-box:11434",
     "quick chat keeps the apply_to_config host")
+  assert_equal(chat.options.args[1], "/cfg/python", "quick chat keeps the apply_to_config python_path")
+  chat = fresh.create_quick_chat_action({ default_model = "gemma:2b", safe_chat = false })
   assert_equal(chat.options.args[1], "/cfg/ollama", "quick chat keeps the apply_to_config ollama_path")
 
   enqueue(true, "tags", "")
@@ -470,9 +531,11 @@ do
 
   -- Options passed to the call win over apply_to_config.
   chat = fresh.create_quick_chat_action({ host = "http://call-box:1", default_model = "gemma:2b",
-    ollama_path = "/call/ollama" })
+    ollama_path = "/call/ollama", safe_chat = false })
   assert_equal(chat.options.set_environment_variables.OLLAMA_HOST, "http://call-box:1", "per-call host wins")
   assert_equal(chat.options.args[1], "/call/ollama", "per-call ollama_path wins")
+  chat = fresh.create_quick_chat_action({ default_model = "gemma:2b", python_path = "/call/python" })
+  assert_equal(chat.options.args[1], "/call/python", "per-call python_path wins")
 
   -- OLLAMA_HOST is used when neither the call nor apply_to_config sets host.
   fake_env.OLLAMA_HOST = "gpu-box"

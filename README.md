@@ -11,6 +11,8 @@ Wezterm plugin for [Ollama](https://ollama.ai) integration with model selection,
 - **Model Selector** - InputSelector dropdown with fuzzy search
 - **Status Bar** - Shows Ollama server status and currently loaded model
 - **Quick Chat** - One-key launch of your preferred model
+- **Safe Chat Tabs** - Model output is shown as plain text, so a model cannot
+  write your clipboard (OSC 52), plant links or retitle tabs
 - **Smart DateTime** - Compact date/time display for status bar
 - **Auto-Detection** - Automatically finds the Ollama binary
 - **Cross-Platform** - Works on macOS (Intel/Apple Silicon) and Linux
@@ -51,6 +53,10 @@ ollama.apply_to_config(config, {
   -- Ollama API
   host = "http://127.0.0.1:11434",  -- Ollama API URL (default: OLLAMA_HOST if set, see below)
   ollama_path = nil,                 -- Auto-detected if nil
+
+  -- Chat tabs (see "Chat tabs and escape sequences" below)
+  safe_chat = true,                  -- false: run `ollama run`, output unfiltered
+  python_path = nil,                 -- Python 3.8+ for the chat client; auto-detected if nil
 
   -- Default model for quick chat (nil = opens model selector)
   default_model = "llama3.2",
@@ -194,19 +200,43 @@ profile; use `launchctl setenv OLLAMA_HOST ...` or set `host` explicitly.
 - [Wezterm](https://wezterm.org) with plugin support
 - [Ollama](https://ollama.ai) installed and running
 - `curl` for API requests
+- Python 3.8 or later for chat tabs (standard library only), unless
+  `safe_chat = false`
 
 The API checks are synchronous, bounded to one or two seconds, and cached to
 avoid running a process on every status update. Set `update_interval` higher if
 the Ollama host is remote or slow.
 
-Tabs the plugin opens run `ollama run` with `OLLAMA_HOST` set to `host`, so a
-model picked from a remote server runs on that server.
-
 Model names and details from the server are shown in the status bar and the
 selector, where WezTerm interprets escape sequences, so names with control
-characters or invalid UTF-8 are skipped. What `ollama run` prints in its tab,
-model output included, goes to the terminal unfiltered, as in any shell. Only
-point `host` at servers you trust, preferably over `https://`.
+characters or invalid UTF-8 are skipped.
+
+### Chat tabs and escape sequences
+
+A model's reply is text from the server, and a terminal acts on escape
+sequences in what it prints. A model, a remote `OLLAMA_HOST`, or anyone between
+you and a plain `http://` host could send:
+
+- OSC 52, which sets your clipboard (WezTerm has no setting to refuse it,
+  globally or per pane);
+- OSC 8 links whose target differs from their text, and OSC 0/2 title changes;
+- the bracketed-paste end marker, cursor movement, or queries such as `CSI 6n`
+  whose answers the terminal types into the chat as if you had.
+
+So chat tabs run `helpers/chat.py`, a small client for Ollama's `/api/chat`
+that ships with the plugin. It streams the reply and removes every escape
+sequence (CSI, OSC, DCS, APC, PM, SOS), their 8-bit C1 forms, all other
+control characters except newline and tab, and bidi overrides, and keeps the
+text. A sequence split across streamed chunks is still removed whole. Error
+messages from the server go through the same filter.
+
+In the chat, Ctrl-C stops a reply, Ctrl-D or `/bye` exits, `/clear` forgets
+the conversation, and `"""` starts and ends a multi-line message, as in
+`ollama run`. It runs on `host` with `OLLAMA_HOST` and `OLLAMA_MODEL` set.
+It does not pull models (run `ollama pull` first), and has no `/set`, `/load`
+or image input; for those, set `safe_chat = false` to get `ollama run` back,
+whose output goes to the terminal unfiltered. Either way, only point `host` at
+servers you trust, preferably over `https://`.
 
 ## Troubleshooting
 
@@ -221,6 +251,13 @@ The plugin uses `127.0.0.1` instead of `localhost` because macOS may resolve `lo
 
 Malformed responses and HTTP errors are treated as unavailable rather than
 raising an error in the WezTerm configuration.
+
+### Chat tab closes at once or says the helper is missing
+
+Chat tabs need Python 3. If it is not in `/opt/homebrew/bin`, `/usr/local/bin`,
+`/usr/bin` or WezTerm's `PATH`, set `python_path`. On Windows the default is
+`python`. Run the client by hand to see errors:
+`python3 helpers/chat.py --host http://127.0.0.1:11434 llama3.2`.
 
 ### Ollama binary not found
 
@@ -244,6 +281,7 @@ follow semantic versioning.
 ## Contributing
 
 Run `make check` before opening a pull request (it needs `lua`, `luac`,
-`curl` and `python3`). If WezTerm is installed, run
+`curl` and `python3`). `make chat` runs only the chat client's tests; set
+`TEST_SEED` to replay a property-test run. If WezTerm is installed, run
 `make integration` to load the plugin with its real Lua API. Issues and PRs are
 welcome at [GitHub](https://github.com/KevinTCoughlin/wezterm-ollama).

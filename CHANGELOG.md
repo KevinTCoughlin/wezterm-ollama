@@ -13,6 +13,14 @@ All notable changes to this project are documented here. The project follows
 
 ### Security
 
+- Chat tabs no longer pass model output to the terminal unfiltered. They run
+  `helpers/chat.py`, a streaming client for `/api/chat` that removes escape
+  sequences and control characters, so a model or a remote host cannot set
+  the clipboard with OSC 52, plant OSC 8 links, change titles, end a bracketed
+  paste or make the terminal type answers to queries. WezTerm has no setting
+  that refuses these per pane. New options: `safe_chat` (default `true`;
+  `false` runs `ollama run` as before) and `python_path`. Chat tabs now need
+  Python 3.8 or later.
 - Model names and parameter sizes from the server, and session file names, are
   shown in the status bar and in InputSelector labels, and WezTerm interprets
   escape sequences in both. A model name holding C0/C1 controls (ESC, OSC 52,
