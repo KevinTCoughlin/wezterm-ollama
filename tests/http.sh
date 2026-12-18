@@ -1,5 +1,6 @@
 #!/bin/sh
-# Run tests/test_http.lua against tests/fake_ollama.py with the real curl.
+# Run tests/test_http.lua (the real curl) and tests/test_sessions.lua (the real
+# chat helper) against tests/fake_ollama.py.
 set -eu
 
 LUA=${LUA:-lua}
@@ -30,3 +31,5 @@ port=$(cat "$work/port")
 # OLLAMA_HOST in the scheme-less form the ollama CLI accepts.
 FAKE_OLLAMA="http://127.0.0.1:$port" OLLAMA_HOST="127.0.0.1:$port/ok" TEST_TMPDIR="$work" \
   "$LUA" tests/test_http.lua
+# The session picker with the real chat helper and a scratch sessions directory.
+FAKE_OLLAMA="http://127.0.0.1:$port" TEST_TMPDIR="$work" PYTHON="$PYTHON" "$LUA" tests/test_sessions.lua

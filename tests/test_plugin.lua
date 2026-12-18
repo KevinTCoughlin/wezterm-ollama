@@ -1,5 +1,6 @@
 local responses = {}
 local random_response = nil -- what json_parse returns for "random" (property test)
+local session_response = nil -- what json_parse returns for "sessions" (the helper's --list-sessions)
 local calls = {}
 local errors = {}
 local unexpected = {}
@@ -68,6 +69,8 @@ function wezterm.json_parse(value)
     }
   elseif value == "random" then
     return random_response
+  elseif value == "sessions" then
+    return session_response
   end
   error("invalid JSON")
 end
@@ -302,6 +305,11 @@ local invalid_options = {
   { { python_path = "" }, "python_path must be a non%-empty string" },
   { { python_path = 3 }, "python_path must be a non%-empty string" },
   { { sessions_dir = "-rf" }, "sessions_dir must be a non%-empty path" },
+  { { save_sessions = "yes" }, "save_sessions must be true or false" },
+  { { max_sessions = 0 }, "max_sessions must be a whole number from 1 to 1000" },
+  { { max_sessions = 2.5 }, "max_sessions must be a whole number from 1 to 1000" },
+  { { max_sessions = 1001 }, "max_sessions must be a whole number from 1 to 1000" },
+  { { max_sessions = "50" }, "max_sessions must be a whole number from 1 to 1000" },
   { { host = 11434 }, "host must be a non%-empty HTTP%(S%) URL" },
 }
 for _, case in ipairs(invalid_options) do
@@ -397,43 +405,141 @@ window = fake_window()
 plugin.create_session_picker_action({})(window, "pane")
 assert_equal(window.toasts[1], "Ollama: Session persistence not enabled", "sessions disabled toast")
 
-local session_lines = {}
-for day = 1, 25 do
-  table.insert(session_lines, string.format("/s/llama3.2:latest_2026-12-%02d.json", day))
+-- The picker asks helpers/chat.py for the sessions: it reads and checks the
+-- files, and reports id, model, title and time, newest first.
+local function session_id(day, suffix)
+  return string.format("202612%02dT101500Z-%s", day, suffix or "0a1b2c3d")
 end
-table.insert(session_lines, "/s/notes.txt")
-enqueue(true, table.concat(session_lines, "\n") .. "\n", "")
-window = fake_window()
-plugin.create_session_picker_action({ save_sessions = true, sessions_dir = "/s" })(window, "pane")
-local find_call = calls[#calls]
-assert_equal(find_call[1] .. " " .. find_call[2], "find /s", "sessions listed from sessions_dir")
-local session_choices = window.performed[1].action.options.choices
-assert_equal(#session_choices, 20, "at most 20 sessions are offered")
-assert_equal(session_choices[1].label, "llama3.2:latest_2026-12-25", "latest session first")
-assert_equal(session_choices[1].id, "/s/llama3.2:latest_2026-12-25.json", "session id is its path")
+local function saved(day, model, title)
+  return { id = session_id(day), model = model or "llama3.2:latest", title = title or ("question " .. day),
+    updated = string.format("2026-12-%02d 10:15", day), messages = 2 }
+end
+local session_opts = { save_sessions = true, sessions_dir = "/s", python_path = "/py", max_sessions = 20 }
 
+session_response = { sessions = {} }
+for day = 25, 1, -1 do
+  table.insert(session_response.sessions, saved(day))
+end
+enqueue(true, "sessions", "")
+window = fake_window()
+plugin.create_session_picker_action(session_opts)(window, "pane")
+assert_equal(table.concat(calls[#calls], " "),
+  "/py -I ./helpers/chat.py --sessions-dir /s --max-sessions 20 --list-sessions", "sessions listed by the helper")
+local session_choices = window.performed[1].action.options.choices
+assert_equal(#session_choices, 21, "at most max_sessions sessions are offered, plus the delete entry")
+assert_equal(session_choices[1].label, "question 25  (llama3.2:latest, 2026-12-25 10:15)", "latest session first")
+assert_equal(session_choices[1].id, session_id(25), "a session is chosen by id, not by path")
+assert_equal(session_choices[21].label, "Delete a saved session...", "the last entry deletes")
+
+-- Resuming runs the helper with the session's id; it restores the history.
 inner = fake_window()
 window.performed[1].action.options.action(inner, "pane", session_choices[1].id, session_choices[1].label)
-local resume_args = inner.performed[1].action.options.args
-assert_equal(resume_args[#resume_args], "llama3.2:latest", "resume runs the session's model")
+local resume = inner.performed[1].action.options
+assert_equal(table.concat(resume.args, " "), "/py -I ./helpers/chat.py --host http://127.0.0.1:11434 "
+  .. "--sessions-dir /s --max-sessions 20 --resume " .. session_id(25), "resume command")
+assert_equal(resume.set_environment_variables.OLLAMA_MODEL, "llama3.2:latest", "resume sets the session's model")
 
-enqueue(false, "", "find: '/s': No such file or directory\n")
-window = fake_window()
-plugin.create_session_picker_action({ save_sessions = true, sessions_dir = "/s" })(window, "pane")
-assert_equal(window.toasts[1], "Ollama: No saved sessions found", "no sessions toast")
+-- An id that was not offered (or no choice at all) opens nothing.
+inner = fake_window()
+window.performed[1].action.options.action(inner, "pane", "../../etc/passwd", "x")
+window.performed[1].action.options.action(inner, "pane", session_id(26), "x")
+window.performed[1].action.options.action(inner, "pane", nil, nil)
+assert_equal(#inner.performed, 0, "only listed sessions can be resumed")
 
--- apply_to_config with sessions creates the directory and binds the picker.
+-- The delete entry opens a second selector; choosing there deletes the file.
+inner = fake_window()
+window.performed[1].action.options.action(inner, "pane", "delete", "Delete a saved session...")
+local delete_selector = inner.performed[1].action
+assert_equal(delete_selector.kind, "InputSelector", "delete opens a selector")
+assert_equal(delete_selector.options.title, "🦙 Delete Ollama Session", "delete selector title")
+assert_equal(#delete_selector.options.choices, 20, "the delete selector lists the sessions only")
 enqueue(true, "", "")
+local deleting = fake_window()
+delete_selector.options.action(deleting, "pane", session_id(24), "x")
+assert_equal(table.concat(calls[#calls], " "),
+  "/py -I ./helpers/chat.py --sessions-dir /s --max-sessions 20 --delete-session " .. session_id(24),
+  "the helper deletes the chosen session")
+assert_equal(deleting.toasts[1], "Ollama: Deleted: question 24", "deletion is confirmed")
+enqueue(false, "", "cannot delete the session: there is no such session\n")
+delete_selector.options.action(deleting, "pane", session_id(23), "x")
+assert(deleting.toasts[2]:match("Could not delete"), "a failed deletion is reported")
+assert(errors[#errors]:match("no such session"), "a failed deletion is logged")
+calls_before = #calls
+delete_selector.options.action(deleting, "pane", "../x", "x")
+delete_selector.options.action(deleting, "pane", nil, nil)
+assert_equal(#calls, calls_before, "nothing is deleted for an id that was not offered")
+
+-- No sessions, a helper that fails, one that cannot be started, and output
+-- that is not a session list.
+session_response = { sessions = {} }
+enqueue(true, "sessions", "")
+window = fake_window()
+plugin.create_session_picker_action(session_opts)(window, "pane")
+assert_equal(window.toasts[1], "Ollama: No saved sessions found", "no sessions toast")
+for _, failure in ipairs({
+  { false, "", "Traceback\n" },
+  { raise = "No such file or directory (os error 2)" },
+  { true, "not json", "" },
+  { true, "wrong-shape", "" },
+}) do
+  table.insert(responses, failure)
+  window = fake_window()
+  local errors_before = #errors
+  plugin.create_session_picker_action(session_opts)(window, "pane")
+  assert(window.toasts[1]:match("Could not list saved sessions"), "listing failure toast")
+  assert_equal(#window.performed, 0, "no picker when listing fails")
+  assert_equal(#errors, errors_before + 1, "listing failure logged")
+end
+
+-- `ollama run` cannot save or restore a conversation: no picker, and say so.
+window = fake_window()
+plugin.create_session_picker_action({ save_sessions = true, safe_chat = false })(window, "pane")
+assert_equal(window.toasts[1], "Ollama: Saved sessions need safe_chat = true", "sessions need the chat helper")
+do
+  local errors_before = #errors
+  dofile("plugin/init.lua").apply_to_config({}, { save_sessions = true, safe_chat = false })
+  assert(errors[errors_before + 1]:match("save_sessions needs safe_chat = true"), "the combination is logged")
+  local unsaved = plugin.create_quick_chat_action({ save_sessions = true, safe_chat = false, default_model = "m",
+    ollama_path = "/o" })
+  assert_equal(table.concat(unsaved.options.args, " "), "/o run m", "ollama run gets no session options")
+end
+
+-- With save_sessions, chats are started with the sessions directory; the
+-- helper creates it (private) and saves as the chat goes. No process is run
+-- at config time.
+calls_before = #calls
 config = {}
-plugin.apply_to_config(config, { save_sessions = true, sessions_dir = "/s" })
-assert_equal(table.concat(calls[#calls], " "), "mkdir -p -- /s", "sessions directory created")
+dofile("plugin/init.lua").apply_to_config(config, { save_sessions = true, sessions_dir = "/s", python_path = "/py",
+  default_model = "gemma:2b", max_sessions = 7 })
+assert_equal(#calls, calls_before, "apply_to_config runs nothing for sessions")
 assert_equal(#config.keys, 3, "selector, quick chat and session keys bound")
 assert_equal(config.keys[3].mods, "LEADER|SHIFT", "session picker binding")
+plugin.apply_to_config({}, { save_sessions = true, sessions_dir = "/s" })
+assert_equal(table.concat(config.keys[2].action.options.args, " "),
+  "/py -I ./helpers/chat.py --host http://127.0.0.1:11434 --sessions-dir /s --max-sessions 7 -- gemma:2b",
+  "a chat with sessions on saves to sessions_dir")
+assert_equal(plugin.defaults.max_sessions, 50, "default session limit")
+assert_equal(plugin.defaults.save_sessions, false, "sessions are opt-in")
 
-enqueue(false, "", "mkdir: permission denied\n")
-plugin.apply_to_config({}, { save_sessions = true, sessions_dir = "/root/s" })
-assert_equal(errors[#errors], "wezterm-ollama: failed to create sessions directory: /root/s",
-  "sessions directory failure logged")
+-- list_sessions is public, for custom pickers.
+session_response = { sessions = { saved(3), saved(2, "gemma:2b", "second") } }
+enqueue(true, "sessions", "")
+local listed = plugin.list_sessions(session_opts)
+assert_equal(#listed, 2, "list_sessions returns the sessions")
+assert_equal(listed[2].model .. "|" .. listed[2].title .. "|" .. listed[2].id, "gemma:2b|second|" .. session_id(2),
+  "list_sessions fields")
+enqueue(false, "", "")
+assert_equal(#plugin.list_sessions(session_opts), 0, "list_sessions is empty when the helper fails")
+
+-- wezterm.home_dir is the home on every platform (Windows has no HOME).
+do
+  wezterm.home_dir = "C:\\Users\\k"
+  local windows = dofile("plugin/init.lua")
+  assert_equal(windows.defaults.sessions_dir, "C:\\Users\\k/.ollama/sessions", "default sessions_dir from home_dir")
+  local expanded = windows.apply_to_config({}, { sessions_dir = "~\\chats" })
+  assert_equal(expanded.sessions_dir, "C:\\Users\\k\\chats", "~ expands to home_dir")
+  wezterm.home_dir = nil
+end
 
 -- Functions built after apply_to_config use its options.
 local applied = plugin.create_quick_chat_action()
@@ -465,12 +571,11 @@ for _, bad_model in ipairs({ "--verbose", "", 5 }) do
   assert_equal(ok, false, "invalid default_model rejected: " .. tostring(bad_model))
   assert(tostring(message):match("default_model must be a model name"), "default_model error: " .. tostring(message))
 end
-enqueue(true, "/s/-x_2026-12-01.json\n", "")
+session_response = { sessions = { saved(1, "-x"), saved(2, "--verbose") } }
+enqueue(true, "sessions", "")
 window = fake_window()
-plugin.create_session_picker_action({ save_sessions = true, sessions_dir = "/s" })(window, "pane")
-inner = fake_window()
-window.performed[1].action.options.action(inner, "pane", "/s/-x_2026-12-01.json", "-x_2026-12-01")
-assert_equal(#inner.performed, 0, "a session named like a flag is not run")
+plugin.create_session_picker_action(session_opts)(window, "pane")
+assert_equal(window.toasts[1], "Ollama: No saved sessions found", "sessions with a flag-like model are not offered")
 
 -- Responses are bounded in size as well as time.
 enqueue(true, "idle", "")
@@ -506,14 +611,16 @@ do
   assert_equal(picked.performed[1].action.options.set_environment_variables.OLLAMA_HOST, "http://cfg-box:11434",
     "selector tab runs on the configured host")
 
-  enqueue(true, "/s/gemma:2b_2026-12-01.json\n", "")
+  session_response = { sessions = { saved(1, "gemma:2b") } }
+  enqueue(true, "sessions", "")
   local session_window = fake_window()
   fresh.create_session_picker_action({ save_sessions = true, sessions_dir = "/s" })(session_window, "pane")
+  assert_equal(calls[#calls][1], "/cfg/python", "session picker keeps the apply_to_config python_path")
   local resumed = fake_window()
-  session_window.performed[1].action.options.action(resumed, "pane", "/s/gemma:2b_2026-12-01.json",
-    "gemma:2b_2026-12-01")
+  session_window.performed[1].action.options.action(resumed, "pane", session_id(1), "x")
   assert_equal(resumed.performed[1].action.options.set_environment_variables.OLLAMA_HOST, "http://cfg-box:11434",
     "session picker keeps the configured host")
+  assert_equal(resumed.performed[1].action.options.args[5], "http://cfg-box:11434", "resume runs on the configured host")
 
   enqueue(true, "running", "")
   fresh.check_status({ update_interval = 0 })
@@ -629,12 +736,31 @@ do
   end
   assert_equal(hostile_status[#hostile_status].Text, "phi3", "status shows the first safe running model")
 
-  enqueue(true, "/s/llama\27]52;c;eA==\7_2026-12-01.json\n/s/qwen3:8b_2026-12-02.json\n", "")
+  -- A session file is untrusted, and so is what the helper reports from
+  -- it: titles, model names, ids and times are all checked before display.
+  session_response = { sessions = {
+    saved(9, nil, "\27]52;c;eA==\7title"),
+    saved(8, "llama\27[2J:latest"),
+    saved(7, nil, "bidi \226\128\174 title"),
+    saved(6, nil, "bad\255utf8"),
+    saved(5, nil, "two\nlines"),
+    saved(4, nil, ("x"):rep(401)),
+    saved(3, nil, ""),
+    { id = "../../../etc/passwd", model = "m", title = "traversal", updated = "", messages = 1 },
+    { id = session_id(2):upper(), model = "m", title = "upper", updated = "", messages = 1 },
+    { id = session_id(2) .. "/..", model = "m", title = "suffix", updated = "", messages = 1 },
+    { id = 5, model = "m", title = "number id" },
+    { id = session_id(2), model = "m", title = 5 },
+    "not a table",
+    { id = session_id(1), model = "qwen3:8b", title = "safe", updated = "\27[31m2026", messages = "many" },
+  } }
+  enqueue(true, "sessions", "")
   local session_window = fake_window()
-  plugin.create_session_picker_action({ save_sessions = true, sessions_dir = "/s" })(session_window, "pane")
+  plugin.create_session_picker_action(session_opts)(session_window, "pane")
   local session_list = session_window.performed[1].action.options.choices
-  assert_equal(#session_list, 1, "a session file name with escapes is not listed")
-  assert_equal(session_list[1].label, "qwen3:8b_2026-12-02", "the safe session is listed")
+  assert_equal(#session_list, 2, "unsafe sessions are not listed")
+  assert_equal(session_list[1].label, "safe  (qwen3:8b)", "the safe session is listed, its unsafe time left out")
+  assert_equal(session_list[1].id, session_id(1), "the safe session's id")
 
   ok, message = pcall(plugin.create_quick_chat_action, { default_model = "llama\27[31m" })
   assert_equal(ok, false, "a default_model with escapes is rejected")
@@ -782,6 +908,51 @@ do
       end
     end
   end
+
+  -- Whatever the session helper prints, the picker does not raise, shows
+  -- only safe labels, and resumes only by a well-formed id.
+  local id_pattern = "^%d%d%d%d%d%d%d%dT%d%d%d%d%d%dZ%-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]$"
+  local function random_session()
+    local session = random_value(1)
+    if type(session) ~= "table" then return session end
+    if math.random() < 0.8 then
+      session.id = math.random() < 0.8 and session_id(math.random(1, 28), string.format("%08x", math.random(0, 0xfffffff)))
+        or random_string(6)
+    end
+    if math.random() < 0.8 then session.model = math.random() < 0.6 and "llama3.2" or random_string(4) end
+    if math.random() < 0.8 then session.title = math.random() < 0.5 and "a question" or random_string(8) end
+    if math.random() < 0.5 then session.updated = random_string(4) end
+    if math.random() < 0.5 then session.messages = random_value(2) end
+    return session
+  end
+  local offered = 0
+  for iteration = 1, 500 do
+    local where = string.format("seed %d, session iteration %d", seed, iteration)
+    local sessions = {}
+    for _ = 1, math.random(0, 6) do sessions[#sessions + 1] = random_session() end
+    session_response = math.random() < 0.9 and { sessions = sessions } or random_value(0)
+    enqueue(true, "sessions", "")
+    local picker_window = fake_window()
+    local ok_picker, picker_err = pcall(plugin.create_session_picker_action(session_opts), picker_window, "pane")
+    assert(ok_picker, where .. ": picker raised " .. tostring(picker_err))
+    if picker_window.performed[1] then
+      local picker = picker_window.performed[1].action.options
+      for index, choice in ipairs(picker.choices) do
+        assert(is_safe(choice.label), where .. string.format(": unsafe label %q", choice.label))
+        if index < #picker.choices then
+          offered = offered + 1
+          assert(choice.id:match(id_pattern), where .. string.format(": bad id %q", choice.id))
+          local resumed = fake_window()
+          picker.action(resumed, "pane", choice.id, choice.label)
+          local args = resumed.performed[1].action.options.args
+          assert_equal(args[#args - 1] .. " " .. args[#args], "--resume " .. choice.id, where .. ": resume args")
+          assert(is_safe(resumed.performed[1].action.options.set_environment_variables.OLLAMA_MODEL),
+            where .. ": unsafe OLLAMA_MODEL")
+        end
+      end
+    end
+  end
+  assert(offered > 20, "the session property test offered sessions: " .. offered)
 
   -- Whatever OLLAMA_HOST holds, apply_to_config does not raise and the host
   -- is an http(s) URL with a hostname.

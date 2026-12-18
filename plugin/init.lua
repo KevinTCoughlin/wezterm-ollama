@@ -89,6 +89,15 @@ local function detect_python_path()
   return detected_python_path
 end
 
+-- The user's home: wezterm.home_dir on every platform, else HOME, else
+-- USERPROFILE (Windows sets no HOME outside Git Bash and the like).
+local function home_dir()
+  local function usable(home)
+    return type(home) == "string" and home ~= "" and home or nil
+  end
+  return usable(wezterm.home_dir) or usable(os.getenv("HOME")) or usable(os.getenv("USERPROFILE"))
+end
+
 local defaults = {
   host = "http://127.0.0.1:11434",
   ollama_path = nil,
@@ -100,8 +109,11 @@ local defaults = {
   update_interval = 15000,
   cache_ttl = 30,
   default_model = nil,
+  -- Save each chat as it goes and offer the saved ones in the session picker.
+  -- Needs safe_chat: `ollama run` can neither save nor restore a conversation.
   save_sessions = false,
-  sessions_dir = (os.getenv("HOME") or "") .. "/.ollama/sessions",
+  sessions_dir = (home_dir() or "") .. "/.ollama/sessions",
+  max_sessions = 50, -- the newest are kept; older ones are deleted
   keys = {
     select_model = "i",
     quick_chat = "o",
@@ -133,11 +145,12 @@ local function due(since, now, interval)
   return not since or now < since or now - since >= interval
 end
 
--- Text from the Ollama server (model names, parameter sizes) and file names
--- from sessions_dir end up in the status bar and in InputSelector labels, and
--- WezTerm reads escape sequences in both. A server, or anyone between it and
--- WezTerm on plain http, could otherwise recolour or rewrite the bar, so text
--- with C0/C1 controls, unterminated bidi overrides or invalid UTF-8 is unsafe.
+-- Text from the Ollama server (model names, parameter sizes) and from saved
+-- sessions (titles, model names) ends up in the status bar and in
+-- InputSelector labels, and WezTerm reads escape sequences in both. A server,
+-- anyone between it and WezTerm on plain http, or an edited session file
+-- could otherwise recolour or rewrite the bar, so text with C0/C1 controls,
+-- unterminated bidi overrides or invalid UTF-8 is unsafe.
 local function unsafe_text(value)
   return not utf8.len(value)
     or value:find("[\0-\31\127]") ~= nil
@@ -171,9 +184,9 @@ local function expand_home(path)
   if type(path) ~= "string" then
     return path -- rejected by the sessions_dir check in resolve_opts
   end
-  if path == "~" or path:sub(1, 2) == "~/" then
-    local home = os.getenv("HOME")
-    if not home or home == "" then
+  if path == "~" or path:sub(1, 2) == "~/" or path:sub(1, 2) == "~\\" then
+    local home = home_dir()
+    if not home then
       error("wezterm-ollama: HOME must be set to expand sessions_dir")
     end
     return home .. path:sub(2)
@@ -308,6 +321,13 @@ local function resolve_opts(user_opts, base)
   if type(opts.sessions_dir) ~= "string" or opts.sessions_dir == ""
       or opts.sessions_dir:sub(1, 1) == "-" then
     error("wezterm-ollama: sessions_dir must be a non-empty path")
+  end
+  if type(opts.save_sessions) ~= "boolean" then
+    error("wezterm-ollama: save_sessions must be true or false")
+  end
+  if type(opts.max_sessions) ~= "number" or opts.max_sessions < 1 or opts.max_sessions > 1000
+      or opts.max_sessions ~= math.floor(opts.max_sessions) then
+    error("wezterm-ollama: max_sessions must be a whole number from 1 to 1000")
   end
 
   return opts
@@ -516,6 +536,81 @@ local function chat_script()
   return repo_dir and (repo_dir .. "/helpers/chat.py") or nil
 end
 
+local function append_session_args(args, opts)
+  table.insert(args, "--sessions-dir")
+  table.insert(args, opts.sessions_dir)
+  table.insert(args, "--max-sessions")
+  table.insert(args, string.format("%d", opts.max_sessions))
+end
+
+-- A session is named by its id alone, never by a path: the helper joins it to
+-- sessions_dir after the same check, so nothing outside that folder is read.
+local SESSION_ID_PATTERN = "^" .. ("%d"):rep(8) .. "T" .. ("%d"):rep(6) .. "Z%-" .. ("[0-9a-f]"):rep(8) .. "$"
+
+-- Runs helpers/chat.py for the session picker. Returns success, stdout.
+local function run_session_helper(opts, ...)
+  local script = chat_script()
+  if not script then
+    wezterm.log_error("wezterm-ollama: cannot find helpers/chat.py; saved sessions need it")
+    return false
+  end
+  local args = { opts.python_path, "-I", script }
+  append_session_args(args, opts)
+  for _, arg in ipairs({ ... }) do
+    table.insert(args, arg)
+  end
+  -- run_child_process raises when the program cannot be started.
+  local ok, success, output, stderr = pcall(wezterm.run_child_process, args)
+  if not ok then
+    wezterm.log_error("wezterm-ollama: unable to run " .. opts.python_path .. ": "
+      .. tostring(success):match("^[^\n]*"))
+    return false
+  end
+  if not success then
+    wezterm.log_error("wezterm-ollama: session helper failed: "
+      .. (type(stderr) == "string" and stderr:gsub("%s+$", "") or ""))
+    return false
+  end
+  return true, output
+end
+
+-- The saved sessions, newest first: { id, model, title, updated, messages }.
+-- The helper reads the files, which are untrusted (anyone can edit one or
+-- drop one in), and sanitizes what it reports; every field is checked again
+-- here because it goes into InputSelector labels. Returns nil when the
+-- helper could not be run.
+local function list_sessions(opts)
+  local success, output = run_session_helper(opts, "--list-sessions")
+  if not success then
+    return nil
+  end
+  local ok, parsed = pcall(wezterm.json_parse, type(output) == "string" and output or "")
+  if not ok or type(parsed) ~= "table" or type(parsed.sessions) ~= "table" then
+    wezterm.log_error("wezterm-ollama: the session helper returned something that is not a session list")
+    return nil
+  end
+  local sessions = {}
+  for _, session in ipairs(parsed.sessions) do
+    if #sessions >= opts.max_sessions then
+      break
+    end
+    if type(session) == "table" and type(session.id) == "string" and session.id:match(SESSION_ID_PATTERN)
+        and valid_model_name(session.model)
+        and type(session.title) == "string" and session.title ~= "" and #session.title <= 400
+        and not unsafe_text(session.title) then
+      local updated = session.updated
+      table.insert(sessions, {
+        id = session.id,
+        model = session.model,
+        title = session.title,
+        updated = type(updated) == "string" and #updated <= 40 and not unsafe_text(updated) and updated or "",
+        messages = type(session.messages) == "number" and session.messages or 0,
+      })
+    end
+  end
+  return sessions
+end
+
 -- A chat tab for `model` on the configured host. By default it runs
 -- helpers/chat.py, which strips every escape sequence and control character
 -- from what the model sends, so a model cannot set the clipboard (OSC 52),
@@ -523,7 +618,12 @@ end
 -- per-pane setting that refuses those. With safe_chat = false it runs
 -- `ollama run`, which talks to OLLAMA_HOST, not to the host the plugin lists
 -- models from, so the configured host is passed along either way.
-local function run_model_action(opts, model)
+--
+-- With save_sessions the helper saves the chat in sessions_dir after every
+-- message, and `resume` (a session id from list_sessions) reopens one with
+-- its history. `ollama run` keeps the conversation inside its own process and
+-- has no way to write it out or read one back, so that path saves nothing.
+local function run_model_action(opts, model, resume)
   local env = { OLLAMA_HOST = opts.host, OLLAMA_MODEL = model }
   if not opts.safe_chat then
     return wezterm.action.SpawnCommandInNewTab({
@@ -539,10 +639,19 @@ local function run_model_action(opts, model)
     end)
   end
   -- -I: ignore PYTHON* variables, the user site and the current directory.
-  return wezterm.action.SpawnCommandInNewTab({
-    args = { opts.python_path, "-I", script, "--host", opts.host, "--", model },
-    set_environment_variables = env,
-  })
+  local args = { opts.python_path, "-I", script, "--host", opts.host }
+  if opts.save_sessions then
+    append_session_args(args, opts)
+  end
+  if resume then
+    -- The helper takes the model from the session file, which it validates.
+    table.insert(args, "--resume")
+    table.insert(args, resume)
+  else
+    table.insert(args, "--")
+    table.insert(args, model)
+  end
+  return wezterm.action.SpawnCommandInNewTab({ args = args, set_environment_variables = env })
 end
 
 local function create_model_selector_action_internal(opts)
@@ -590,12 +699,49 @@ local function create_quick_chat_action_internal(opts)
   return run_model_action(opts, opts.default_model)
 end
 
-local function mkdir_p(path)
-  if type(path) ~= "string" or path == "" then
-    return false
+local DELETE_CHOICE = "delete"
+
+local function session_choices(sessions)
+  local choices = {}
+  for _, session in ipairs(sessions) do
+    local details = session.model
+    if session.updated ~= "" then
+      details = details .. ", " .. session.updated
+    end
+    table.insert(choices, { id = session.id, label = session.title .. "  (" .. details .. ")" })
   end
-  local success = wezterm.run_child_process({ "mkdir", "-p", "--", path })
-  return success
+  return choices
+end
+
+local function find_session(sessions, id)
+  for _, session in ipairs(sessions) do
+    if session.id == id then
+      return session
+    end
+  end
+  return nil
+end
+
+-- A second selector, opened from the last entry of the picker: the chosen
+-- session's file is deleted.
+local function delete_session_selector(opts, sessions)
+  return wezterm.action.InputSelector({
+    title = opts.icon .. " Delete Ollama Session",
+    description = "Choose a saved session to delete (Esc to cancel)",
+    choices = session_choices(sessions),
+    fuzzy = true,
+    action = wezterm.action_callback(function(window, _, id)
+      local session = id and find_session(sessions, id)
+      if not session then
+        return
+      end
+      if run_session_helper(opts, "--delete-session", session.id) then
+        window:toast_notification("Ollama", "Deleted: " .. session.title, nil, 3000)
+      else
+        window:toast_notification("Ollama", "Could not delete the session. See the WezTerm debug overlay.", nil, 3000)
+      end
+    end),
+  })
 end
 
 local function create_session_picker_action_internal(opts)
@@ -604,44 +750,36 @@ local function create_session_picker_action_internal(opts)
       window:toast_notification("Ollama", "Session persistence not enabled", nil, 3000)
       return
     end
-
-    local success, output = wezterm.run_child_process({
-      "find", opts.sessions_dir, "-maxdepth", "1", "-name", "*.json", "-type", "f",
-    })
-    local sessions = {}
-    if success and output then
-      for line in output:gmatch("[^\n]+") do
-        local filename = line:match("([^/]+)%.json$")
-        if filename and not unsafe_text(filename) then
-          table.insert(sessions, { path = line, name = filename })
-        end
-      end
-      table.sort(sessions, function(a, b)
-        return a.name > b.name
-      end)
-      while #sessions > 20 do
-        table.remove(sessions)
-      end
+    if not opts.safe_chat then
+      window:toast_notification("Ollama", "Saved sessions need safe_chat = true", nil, 3000)
+      return
     end
 
+    local sessions = list_sessions(opts)
+    if not sessions then
+      window:toast_notification("Ollama", "Could not list saved sessions. See the WezTerm debug overlay.", nil, 3000)
+      return
+    end
     if #sessions == 0 then
       window:toast_notification("Ollama", "No saved sessions found", nil, 3000)
       return
     end
 
-    local choices = {}
-    for _, session in ipairs(sessions) do
-      table.insert(choices, { id = session.path, label = session.name })
-    end
+    local choices = session_choices(sessions)
+    table.insert(choices, { id = DELETE_CHOICE, label = "Delete a saved session..." })
     window:perform_action(wezterm.action.InputSelector({
       title = opts.icon .. " Resume Ollama Session",
       description = "Choose a session to resume",
       choices = choices,
       fuzzy = true,
-      action = wezterm.action_callback(function(inner_window, inner_pane, _, label)
-        local model = label and label:match("^([^_]+)")
-        if valid_model_name(model) then
-          inner_window:perform_action(run_model_action(opts, model), inner_pane)
+      action = wezterm.action_callback(function(inner_window, inner_pane, id)
+        if id == DELETE_CHOICE then
+          inner_window:perform_action(delete_session_selector(opts, sessions), inner_pane)
+          return
+        end
+        local session = id and find_session(sessions, id)
+        if session then
+          inner_window:perform_action(run_model_action(opts, session.model, session.id), inner_pane)
         end
       end),
     }), pane)
@@ -667,8 +805,11 @@ function M.apply_to_config(config, user_opts)
   local opts = resolve_opts(user_opts)
   resolved_opts = opts
 
-  if opts.save_sessions and not mkdir_p(opts.sessions_dir) then
-    wezterm.log_error("wezterm-ollama: failed to create sessions directory: " .. opts.sessions_dir)
+  -- The chat helper creates sessions_dir, private to the user, with the
+  -- first saved chat.
+  if opts.save_sessions and not opts.safe_chat then
+    wezterm.log_error("wezterm-ollama: save_sessions needs safe_chat = true; "
+      .. "chats run with `ollama run` are not saved and cannot be resumed")
   end
 
   config.keys = config.keys or {}
@@ -702,6 +843,10 @@ end
 
 function M.fetch_models(user_opts)
   return fetch_models(resolve_opts(user_opts, resolved_opts))
+end
+
+function M.list_sessions(user_opts)
+  return list_sessions(resolve_opts(user_opts, resolved_opts)) or {}
 end
 
 M.smart_datetime = smart_datetime
