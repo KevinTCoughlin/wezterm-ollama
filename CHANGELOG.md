@@ -7,6 +7,18 @@ All notable changes to this project are documented here. The project follows
 
 ### Added
 
+- Saved sessions that work (#5). `save_sessions = true` used to bind a picker
+  over a folder nothing wrote to, and "resuming" started a new chat. Now the
+  chat client saves each chat in `sessions_dir` after every message, one
+  private JSON file per chat, and the picker (`LEADER` + `SHIFT` + `O`) lists
+  them most recent first by their first line, reopens one with its history as
+  context, or deletes one. New option `max_sessions` (default 50) bounds how
+  many are kept, and a saved chat is at most 2 MiB. Saved text is sanitized,
+  and session files are read as untrusted input: links, pipes, oversized or
+  malformed files are refused, and everything shown from one is sanitized
+  again. `list_sessions(opts)` returns the list. Needs `safe_chat`: `ollama
+  run` cannot save or restore a conversation, and with `safe_chat = false`
+  the picker says so. See "Saved sessions" in the README.
 - With more than one model loaded, the status bar shows the first and a count
   of the rest (`🦙 ● llama3.2 +1`). `check_status` returns that count as a
   third value.
@@ -30,6 +42,12 @@ All notable changes to this project are documented here. The project follows
 
 ### Changed
 
+- **Behaviour change:** the session picker no longer lists arbitrary `*.json`
+  files from `sessions_dir` by file name, only chats saved by the plugin, and
+  `apply_to_config` no longer runs `mkdir` at startup; the folder is created,
+  private, with the first saved chat. `save_sessions` must be a boolean.
+- `~` in `sessions_dir`, and its default, use `wezterm.home_dir`, so they
+  resolve on Windows, where `HOME` is usually unset.
 - **Behaviour change:** when neither the call nor `apply_to_config` sets
   `host`, the plugin uses `OLLAMA_HOST` from WezTerm's environment, like the
   `ollama` CLI, before falling back to `http://127.0.0.1:11434`. An unusable

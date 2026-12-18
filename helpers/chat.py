@@ -13,12 +13,23 @@ escape sequences and control characters and keeps the text.
 Standard library only (Python 3.8+). Streams from /api/chat; Ctrl-C stops a
 reply, Ctrl-D or /bye exits, and \"\"\" starts and ends a multi-line message,
 as in `ollama run`.
+
+With --sessions-dir, the conversation is saved after every message as one
+JSON file per chat, private to the user, and --resume ID opens one again with
+its history. What is saved is the sanitized text. A session file is read as
+untrusted input all the same: anyone can edit one or drop one in, so loading
+checks its size, type and shape and sanitizes every string before it is shown
+or listed. --list-sessions and --delete-session serve the plugin's picker.
 """
 
 import argparse
+import binascii
 import json
 import os
+import re
+import stat
 import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -31,11 +42,32 @@ DEFAULT_HOST = "http://127.0.0.1:11434"
 MAX_LINE_BYTES = 1 << 20  # one streamed JSON object; Ollama sends a few hundred bytes
 MAX_ERROR_BYTES = 64 * 1024
 
+SESSION_FORMAT = "wezterm-ollama-session"
+SESSION_VERSION = 1
+# The whole file name, less ".json": UTC start time and eight random hex
+# digits. Nothing else is ever opened, listed or deleted, so an id cannot
+# name a file outside the sessions directory or one this client did not write.
+SESSION_ID = re.compile(r"\A[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}\Z")
+SESSION_TMP = re.compile(r"\A\.[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}\.json\.[0-9a-f]{8}\.tmp\Z")
+MAX_SESSION_BYTES = 2 * 1024 * 1024  # one saved chat; far more text than a local model's context
+DEFAULT_MAX_SESSIONS = 50  # the newest are kept, so at most about 100 MiB
+MAX_SESSIONS_LIMIT = 1000
+MAX_DIR_ENTRIES = 10000  # directory entries looked at when listing
+LIST_SPARE_FILES = 64  # unusable files a listing reads past before it stops
+MAX_MODEL_CHARS = 255
+TITLE_CHARS = 60
+TITLE_SCAN_CHARS = 4096
+STALE_TMP_SECONDS = 3600
+
 # Bidi embeddings, overrides and isolates: unterminated, they reorder the
 # rest of the line, which can make shown text read differently from what it is.
 BIDI_CONTROLS = frozenset(range(0x202A, 0x202F)) | frozenset(range(0x2066, 0x206A))
 
 _GROUND, _ESCAPE, _CSI, _STRING, _STRING_ESCAPE = range(5)
+
+# Every character the ground state does not pass through unchanged. Text with
+# none of them (nearly all text) is returned as it is, without the loop.
+_SPECIAL = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\ud800-\udfff]")
 
 
 class Sanitizer:
@@ -59,6 +91,8 @@ class Sanitizer:
         self.state = _GROUND
 
     def feed(self, text):
+        if self.state == _GROUND and not _SPECIAL.search(text):
+            return text
         out = []
         append = out.append
         state = self.state
@@ -220,6 +254,353 @@ def stream_reply(host, model, messages, out, style, timeout):
     return "".join(parts)
 
 
+class SessionError(Exception):
+    pass
+
+
+def valid_model(name):
+    """A model name that can be shown and passed along as it is."""
+    return (isinstance(name, str) and 0 < len(name) <= MAX_MODEL_CHARS and not name.startswith("-")
+            and name == name.strip() and "\n" not in name and "\t" not in name and sanitize(name) == name)
+
+
+def utc_stamp(pattern="%Y-%m-%dT%H:%M:%SZ"):
+    return time.strftime(pattern, time.gmtime())
+
+
+def local_time(seconds):
+    try:
+        return time.strftime("%Y-%m-%d %H:%M", time.localtime(seconds))
+    except (OverflowError, ValueError, OSError):
+        return ""
+
+
+def session_title(text):
+    """The first line with anything on it, on one line and short. `text` is sanitized."""
+    for line in text.splitlines():
+        words = " ".join(line.split())
+        if words:
+            return words if len(words) <= TITLE_CHARS else words[:TITLE_CHARS - 1].rstrip() + "…"
+    return ""
+
+
+def _small_int(digits):
+    # A session holds one number, its version. A long run of digits would
+    # only cost time to convert.
+    return int(digits) if len(digits) <= 9 else -1
+
+
+def read_session_file(path):
+    """The bytes of a regular file no larger than a session may be."""
+    if os.path.islink(path):
+        raise SessionError("it is a link, not a file")
+    # O_NOFOLLOW: not through a link swapped in after the check. O_NONBLOCK:
+    # opening a FIFO someone left there returns instead of waiting for a writer.
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as err:
+        raise SessionError(err.strerror or "it cannot be opened")
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise SessionError("it is not a regular file")
+        if info.st_size > MAX_SESSION_BYTES:
+            raise SessionError("it is larger than a saved session can be")
+        pieces = []
+        left = MAX_SESSION_BYTES + 1
+        while left > 0:
+            piece = os.read(fd, min(left, 1 << 16))
+            if not piece:
+                break
+            pieces.append(piece)
+            left -= len(piece)
+        if left <= 0:
+            raise SessionError("it is larger than a saved session can be")
+        return b"".join(pieces), info.st_mtime
+    except OSError as err:
+        raise SessionError(err.strerror or "it cannot be read")
+    finally:
+        os.close(fd)
+
+
+def decode_session(data):
+    """Checks the shape of a session file.
+
+    Returns (model, created, messages, skipped): `messages` are the entries
+    that are a user or assistant turn with text, their content NOT yet
+    sanitized; `skipped` counts the entries that were anything else.
+    """
+    try:
+        document = json.loads(data.decode("utf-8", "replace"), parse_int=_small_int,
+                              parse_float=lambda digits: 0.0)
+    except (ValueError, RecursionError, MemoryError):
+        raise SessionError("it is not valid JSON")
+    if not isinstance(document, dict) or document.get("format") != SESSION_FORMAT:
+        raise SessionError("it is not a wezterm-ollama session")
+    version = document.get("version")
+    if type(version) is not int or version != SESSION_VERSION:
+        raise SessionError("it is in a format this version cannot read")
+    model = document.get("model")
+    if not valid_model(model):
+        raise SessionError("its model name is not usable")
+    entries = document.get("messages")
+    if not isinstance(entries, list):
+        raise SessionError("it has no list of messages")
+    created = document.get("created")
+    if not isinstance(created, str) or not re.match(r"\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\Z", created):
+        created = ""
+    messages = []
+    for entry in entries:
+        if (isinstance(entry, dict) and entry.get("role") in ("user", "assistant")
+                and isinstance(entry.get("content"), str)):
+            messages.append({"role": entry["role"], "content": entry["content"]})
+    return model, created, messages, len(entries) - len(messages)
+
+
+def encode_session(model, created, messages):
+    """The file for a session, and whether its oldest turns had to be left out."""
+    if not valid_model(model):
+        raise SessionError("the model name cannot be saved")
+    kept = list(messages)
+    while True:
+        document = {
+            "format": SESSION_FORMAT,
+            "version": SESSION_VERSION,
+            "model": model,
+            "created": created,
+            "updated": utc_stamp(),
+            "messages": kept,
+        }
+        # ensure_ascii: the file is plain ASCII whatever the text.
+        data = json.dumps(document, ensure_ascii=True, indent=1).encode("ascii") + b"\n"
+        if len(data) <= MAX_SESSION_BYTES:
+            return data, len(kept) < len(messages)
+        if len(kept) <= 2:
+            raise SessionError("the last exchange is larger than a saved session can be")
+        del kept[:max(2, len(kept) // 8 * 2)]  # whole exchanges, oldest first
+
+
+class SessionStore:
+    """The sessions directory: one <id>.json per chat, newest first."""
+
+    def __init__(self, directory, max_sessions=DEFAULT_MAX_SESSIONS):
+        self.directory = directory
+        self.max_sessions = max(1, min(int(max_sessions), MAX_SESSIONS_LIMIT))
+
+    def new_id(self):
+        return utc_stamp("%Y%m%dT%H%M%SZ") + "-" + binascii.hexlify(os.urandom(4)).decode("ascii")
+
+    def path(self, session_id):
+        if not isinstance(session_id, str) or not SESSION_ID.match(session_id):
+            raise SessionError("that is not a session id")
+        return os.path.join(self.directory, session_id + ".json")
+
+    def scan(self):
+        """(mtime, id) of the session files, newest first, and stale temporary files."""
+        found, stale = [], []
+        try:
+            entries = os.scandir(self.directory)
+        except OSError:
+            return found, stale
+        now = time.time()
+        with entries:
+            for count, entry in enumerate(entries):
+                if count >= MAX_DIR_ENTRIES:
+                    break
+                name = entry.name
+                is_session = name.endswith(".json") and SESSION_ID.match(name[:-5])
+                if not is_session and not SESSION_TMP.match(name):
+                    continue
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if not stat.S_ISREG(info.st_mode):
+                    continue
+                if is_session:
+                    found.append((info.st_mtime, name[:-5]))
+                elif now - info.st_mtime > STALE_TMP_SECONDS:
+                    stale.append(entry.path)
+        found.sort(reverse=True)
+        return found, stale
+
+    def list(self):
+        """What the picker shows: the newest max_sessions sessions that load.
+
+        Files that do not load are passed over, up to LIST_SPARE_FILES of
+        them, so junk dropped in cannot make this read without end.
+        """
+        sessions = []
+        for mtime, session_id in self.scan()[0][:self.max_sessions + LIST_SPARE_FILES]:
+            if len(sessions) >= self.max_sessions:
+                break
+            try:
+                data, _ = read_session_file(self.path(session_id))
+                model, _, messages, _ = decode_session(data)
+            except SessionError:
+                continue
+            title = ""
+            for message in messages:
+                if message["role"] == "user":
+                    title = session_title(sanitize(message["content"][:TITLE_SCAN_CHARS]))
+                    if title:
+                        break
+            if not messages:
+                continue  # nothing to resume
+            sessions.append({
+                "id": session_id,
+                "model": model,
+                "title": title or "(no title)",
+                "updated": local_time(mtime),
+                "messages": len(messages),
+            })
+        return sessions
+
+    def load(self, session_id):
+        data, mtime = read_session_file(self.path(session_id))
+        model, created, raw, skipped = decode_session(data)
+        messages = []
+        for message in raw:
+            content = sanitize(message["content"])
+            if content.strip():
+                messages.append({"role": message["role"], "content": content})
+            else:
+                skipped += 1
+        session = Session(self, model, session_id, created, messages)
+        session.skipped = skipped
+        session.when = local_time(mtime)
+        # A chat that ended while a reply was on its way: the question is
+        # shown, but not kept as context, like a reply stopped with Ctrl-C.
+        while session.messages and session.messages[-1]["role"] == "user":
+            if session.unanswered is None:
+                session.unanswered = session.messages.pop()["content"]
+            else:
+                session.messages.pop()  # an earlier one in a row: left out
+                session.skipped += 1
+        return session
+
+    def write(self, session_id, model, created, messages):
+        """Replaces the session file in one step; returns True if it was trimmed."""
+        path = self.path(session_id)
+        data, trimmed = encode_session(model, created, messages)
+        os.makedirs(self.directory, mode=0o700, exist_ok=True)
+        temporary = os.path.join(self.directory, ".%s.json.%s.tmp" % (
+            session_id, binascii.hexlify(os.urandom(4)).decode("ascii")))
+        # 0600 from the start, and O_EXCL so it is a new file, not someone's link.
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+                     | getattr(os, "O_BINARY", 0), 0o600)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+                handle.flush()
+                try:
+                    os.fsync(handle.fileno())
+                except OSError:
+                    pass
+            os.replace(temporary, path)
+        except BaseException:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+            raise
+        return trimmed
+
+    def delete(self, session_id):
+        path = self.path(session_id)
+        try:
+            if not stat.S_ISREG(os.lstat(path).st_mode):
+                raise SessionError("it is not a regular file")
+            os.unlink(path)
+        except FileNotFoundError:
+            raise SessionError("there is no such session")
+        except OSError as err:
+            raise SessionError(err.strerror or "it cannot be deleted")
+
+    def prune(self, keep=None):
+        """Deletes all but the newest max_sessions sessions, and stale temporary files."""
+        found, stale = self.scan()
+        doomed = [self.path(session_id) for _, session_id in found[self.max_sessions:] if session_id != keep]
+        for path in doomed + stale:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+
+class Session:
+    """One chat being saved. Holds the sanitized copy of its messages."""
+
+    def __init__(self, store, model, session_id=None, created=None, messages=None):
+        self.store = store
+        self.model = model
+        self.id = session_id or store.new_id()
+        self.on_disk = session_id is not None
+        self.created = created or utc_stamp()
+        self.messages = list(messages or [])
+        self.skipped = 0
+        self.unanswered = None
+        self.when = ""
+        self.problem = None
+
+    def add(self, role, content):
+        self.messages.append({"role": role, "content": sanitize(content)})
+
+    def pop(self):
+        if self.messages:
+            self.messages.pop()
+
+    def fresh(self):
+        """A new, empty session for the same model; this one stays saved."""
+        return Session(self.store, self.model)
+
+    def save(self):
+        """Writes the file. Returns a notice to show, when there is a new one."""
+        notice = None
+        try:
+            if not self.messages:
+                if self.on_disk:
+                    self.on_disk = False
+                    try:
+                        self.store.delete(self.id)
+                    except SessionError:
+                        pass  # already gone
+            else:
+                if self.store.write(self.id, self.model, self.created, self.messages):
+                    notice = "This chat is larger than a saved session can be; its oldest turns are no longer saved."
+                if not self.on_disk:
+                    self.on_disk = True
+                    self.store.prune(keep=self.id)
+        except SessionError as err:
+            notice = "This chat is not being saved: %s." % err
+        except OSError as err:
+            notice = "This chat is not being saved: %s." % (err.strerror or err)
+        if notice == self.problem:
+            return None
+        self.problem = notice
+        return notice
+
+
+def replay(session, out, style):
+    """Shows a resumed session the way it looked, sanitized again on the way out."""
+    out.write(style.dim("Resumed the chat%s, %d message%s." % (
+        " from " + session.when if session.when else "", len(session.messages),
+        "" if len(session.messages) == 1 else "s")) + "\n")
+    if session.skipped:
+        out.write(style.dim("%d entr%s in the saved file could not be used and %s left out." % (
+            session.skipped, "y" if session.skipped == 1 else "ies",
+            "was" if session.skipped == 1 else "were")) + "\n")
+    out.write("\n")
+    for message in session.messages:
+        text = sanitize(message["content"])
+        out.write((">>> " + text + "\n") if message["role"] == "user" else (text + "\n\n"))
+    if session.unanswered:
+        out.write(">>> " + sanitize(session.unanswered) + "\n")
+        out.write(style.dim("No reply to this was saved. Send it again to ask.") + "\n\n")
+    out.flush()
+
+
 def read_message(prompt_in):
     """One message: a line, or the lines between triple quotes."""
     line = prompt_in(">>> ")
@@ -236,7 +617,7 @@ def read_message(prompt_in):
 
 
 HELP = """Available commands:
-  /clear    Forget the conversation so far
+  /clear    Forget the conversation so far (a saved chat stays saved)
   /bye      Exit (or press Ctrl-D)
   /?        Show this help
 
@@ -244,12 +625,26 @@ Start and end a message with \"\"\" to write several lines.
 Ctrl-C stops a reply; the model's output is shown as plain text only."""
 
 
-def chat(host, model, out=None, prompt_in=input, style=None, timeout=300.0):
+def chat(host, model, out=None, prompt_in=input, style=None, timeout=300.0, session=None):
+    """The chat loop. `session`, when given, is saved after every message."""
     out = out or sys.stdout
     style = style or Style(False)
     messages = []
     out.write(style.dim("%s on %s. /? for help, Ctrl-D or /bye to exit." % (sanitize(model), sanitize(host))) + "\n")
+    if session is not None:
+        out.write(style.dim("This chat is saved in %s." % sanitize(session.store.directory)) + "\n")
+    if session is not None and (session.messages or session.unanswered):
+        # The model gets what the file held, sanitized; the user sees the same.
+        messages = [dict(message) for message in session.messages]
+        replay(session, out, style)
     out.flush()
+
+    def save():
+        notice = session.save() if session is not None else None
+        if notice:
+            out.write(style.dim(sanitize(notice)) + "\n")
+            out.flush()
+
     while True:
         try:
             text = read_message(prompt_in)
@@ -268,6 +663,8 @@ def chat(host, model, out=None, prompt_in=input, style=None, timeout=300.0):
                 return 0
             if name == "/clear":
                 messages = []
+                if session is not None:
+                    session = session.fresh()
                 out.write("Cleared session context.\n")
             elif name in ("/?", "/help"):
                 out.write(HELP + "\n")
@@ -275,19 +672,27 @@ def chat(host, model, out=None, prompt_in=input, style=None, timeout=300.0):
                 out.write("Unknown command '%s'. Type /? for help.\n" % sanitize(name))
             continue
         messages.append({"role": "user", "content": text})
+        if session is not None:
+            # Saved before the reply, so a tab closed mid-answer keeps the question.
+            session.add("user", text)
+            save()
         try:
             reply = stream_reply(host, model, messages, out, style, timeout)
-        except KeyboardInterrupt:
+        except (KeyboardInterrupt, ChatError) as err:
             messages.pop()
-            out.write("\n^C\n\n")
+            if isinstance(err, ChatError):
+                out.write("\nError: " + sanitize(str(err)) + "\n\n")
+            else:
+                out.write("\n^C\n\n")
             out.flush()
-            continue
-        except ChatError as err:
-            messages.pop()
-            out.write("\nError: " + sanitize(str(err)) + "\n\n")
-            out.flush()
+            if session is not None:
+                session.pop()
+                save()
             continue
         messages.append({"role": "assistant", "content": reply})
+        if session is not None:
+            session.add("assistant", reply)
+            save()
 
 
 def main(argv=None):
@@ -296,8 +701,35 @@ def main(argv=None):
                         help="Ollama base URL (default: OLLAMA_HOST, else " + DEFAULT_HOST + ")")
     parser.add_argument("--timeout", type=float, default=300.0,
                         help="seconds to wait for the server to connect or send more (default 300)")
-    parser.add_argument("model")
+    parser.add_argument("--sessions-dir", default=None,
+                        help="save the chat in this directory, one JSON file per chat")
+    parser.add_argument("--max-sessions", type=int, default=DEFAULT_MAX_SESSIONS,
+                        help="saved chats to keep; older ones are deleted (default %d)" % DEFAULT_MAX_SESSIONS)
+    parser.add_argument("--resume", metavar="ID", default=None,
+                        help="continue the saved chat with this id (see --list-sessions)")
+    parser.add_argument("--list-sessions", action="store_true",
+                        help="print the saved chats as JSON, newest first, and exit")
+    parser.add_argument("--delete-session", metavar="ID", default=None, help="delete a saved chat and exit")
+    parser.add_argument("model", nargs="?", default=None,
+                        help="the model to chat with (with --resume: instead of the saved chat's)")
     args = parser.parse_args(argv)
+    if (args.resume or args.list_sessions or args.delete_session) and not args.sessions_dir:
+        parser.error("--resume, --list-sessions and --delete-session need --sessions-dir")
+    if args.model is None and not (args.resume or args.list_sessions or args.delete_session):
+        parser.error("a model name is required")
+    store = SessionStore(args.sessions_dir, args.max_sessions) if args.sessions_dir else None
+
+    if args.list_sessions:
+        # One line of ASCII JSON: nothing in it depends on the console's encoding.
+        sys.stdout.write(json.dumps({"sessions": store.list()}, ensure_ascii=True) + "\n")
+        return 0
+    if args.delete_session:
+        try:
+            store.delete(args.delete_session)
+        except SessionError as err:
+            sys.stderr.write("cannot delete the session: %s\n" % err)
+            return 1
+        return 0
 
     host = (args.host or os.environ.get("OLLAMA_HOST") or DEFAULT_HOST).rstrip("/")
     if not host.startswith(("http://", "https://")):
@@ -307,7 +739,21 @@ def main(argv=None):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
     style = Style(sys.stdout.isatty() and not os.environ.get("NO_COLOR"))
-    return chat(host, args.model, sys.stdout, input, style, args.timeout)
+    session = None
+    model = args.model
+    if args.resume:
+        try:
+            session = store.load(args.resume)
+        except SessionError as err:
+            # A non-zero status keeps the WezTerm tab open to show this.
+            sys.stdout.write("Error: cannot resume the saved chat: %s.\n" % sanitize(str(err)))
+            return 1
+        if model is None:
+            model = session.model
+        session.model = model
+    elif store is not None:
+        session = Session(store, model)
+    return chat(host, model, sys.stdout, input, style, args.timeout, session)
 
 
 if __name__ == "__main__":

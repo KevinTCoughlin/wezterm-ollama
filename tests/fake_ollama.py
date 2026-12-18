@@ -134,6 +134,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 for _ in range(400):
                     self.chunk(chat_line("tick "))
                     time.sleep(0.05)
+            elif case == "recall":
+                # The whole conversation as the server received it.
+                messages = request.get("messages") or []
+                self.chunk(chat_line("[%d] " % len(messages)))
+                self.chunk(chat_line(" | ".join("%s: %s" % (m.get("role"), m.get("content")) for m in messages)))
             else:  # echo: the number of messages and the last user message
                 messages = request.get("messages") or []
                 self.chunk(chat_line("[%d] " % len(messages)))

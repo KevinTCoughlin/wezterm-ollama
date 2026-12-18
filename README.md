@@ -13,6 +13,8 @@ Wezterm plugin for [Ollama](https://ollama.ai) integration with model selection,
 - **Quick Chat** - One-key launch of your preferred model
 - **Safe Chat Tabs** - Model output is shown as plain text, so a model cannot
   write your clipboard (OSC 52), plant links or retitle tabs
+- **Saved Sessions** (opt-in) - Chats are saved as they go; a picker reopens
+  one with its history, or deletes it
 - **Smart DateTime** - Compact date/time display for status bar
 - **Auto-Detection** - Automatically finds the Ollama binary
 - **Cross-Platform** - Works on macOS (Intel/Apple Silicon) and Linux
@@ -65,15 +67,16 @@ ollama.apply_to_config(config, {
   cache_ttl = 30,          -- Seconds to cache model list
   update_interval = 15000, -- Milliseconds between status API checks
 
-  -- Features
-  save_sessions = false,
-  sessions_dir = "~/.ollama/sessions",
+  -- Saved sessions (see "Saved sessions" below; needs safe_chat)
+  save_sessions = false,               -- true: save every chat and bind the session picker
+  sessions_dir = "~/.ollama/sessions", -- one JSON file per chat
+  max_sessions = 50,                   -- newest kept; older ones are deleted
 
   -- Keybindings (LEADER + key, set to false to disable)
   keys = {
     select_model = "i",      -- Model selector
     quick_chat = "o",        -- Quick chat with default model
-    resume_session = "O",    -- Session picker (requires save_sessions)
+    resume_session = "O",    -- Session picker, LEADER + SHIFT + O (requires save_sessions)
   },
 
   -- Colors (Tokyo Night defaults)
@@ -182,6 +185,8 @@ profile; use `launchctl setenv OLLAMA_HOST ...` or set `host` explicitly.
 | `get_datetime_elements(opts)` | Get smart datetime elements |
 | `create_model_selector_action(opts)` | Create model selector action |
 | `create_quick_chat_action(opts)` | Create quick chat action |
+| `create_session_picker_action(opts)` | Create session picker action (needs `save_sessions`) |
+| `list_sessions(opts)` | Saved sessions, newest first: `{ id, model, title, updated, messages }` |
 | `check_status(opts)` | Check Ollama server status: `"running"` or `"stopped"`, the first loaded model, and how many more are loaded |
 | `fetch_models(opts)` | Fetch available models |
 | `smart_datetime()` | Get formatted date/time string |
@@ -231,12 +236,70 @@ text. A sequence split across streamed chunks is still removed whole. Error
 messages from the server go through the same filter.
 
 In the chat, Ctrl-C stops a reply, Ctrl-D or `/bye` exits, `/clear` forgets
-the conversation, and `"""` starts and ends a multi-line message, as in
-`ollama run`. It runs on `host` with `OLLAMA_HOST` and `OLLAMA_MODEL` set.
+the conversation (a saved one stays saved), and `"""` starts and ends a
+multi-line message, as in `ollama run`. It runs on `host` with `OLLAMA_HOST` and `OLLAMA_MODEL` set.
 It does not pull models (run `ollama pull` first), and has no `/set`, `/load`
 or image input; for those, set `safe_chat = false` to get `ollama run` back,
 whose output goes to the terminal unfiltered. Either way, only point `host` at
 servers you trust, preferably over `https://`.
+
+### Saved sessions
+
+Off by default. With `save_sessions = true`, every chat tab the plugin opens
+is saved in `sessions_dir`, and `LEADER` + `SHIFT` + `O` opens a picker of the
+saved chats, most recent first. Each entry shows the chat's first line, its
+model and when it was last used.
+
+- **Saved as it goes.** The file is rewritten after your message is sent and
+  again after the reply, each time in one step (a temporary file, then a
+  rename). Closing the tab, a crash or a reboot loses at most the reply that
+  was still arriving; the question it answered is kept and shown as
+  unanswered when you resume. A reply you stop with Ctrl-C, or one that ends
+  in an error, is not kept, with its question, as in the chat itself.
+- **Resuming.** Picking a session opens a tab that shows the earlier turns and
+  sends them to the model as context, on the model the chat was saved with.
+  New messages go into the same file. `/clear` leaves the saved chat as it is
+  and starts a new one.
+- **Deleting.** The last entry of the picker, "Delete a saved session...",
+  opens the list again; the session picked there is deleted. Or delete the
+  file.
+- **Where and what.** One file per chat, `<UTC start time>-<random>.json`,
+  for example `20261217T224003Z-1a2b3c4d.json`, holding the model name and
+  the list of `user` and `assistant` messages. The directory is created with
+  the first saved chat, for you only (`0700`), and the files are `0600`.
+  `~` in `sessions_dir` is your home as WezTerm reports it, on Windows too,
+  where the files get the permissions of the folder they are in. The default
+  stays `~/.ollama/sessions`; Ollama itself keeps nothing there.
+- **Limits.** The newest `max_sessions` chats (default 50) are kept; starting
+  a new one deletes the oldest beyond that. A saved chat is at most 2 MiB;
+  past that its oldest turns are dropped from the file, and the chat says so.
+  Only files with a session's name are ever listed, pruned or deleted, so
+  anything else you keep in that folder is left alone.
+- **What is stored is text.** The saved copy is the sanitized text: the
+  escape sequences a model sent are not written to disk, and what you typed
+  or pasted is cleaned the same way. Chats are stored unencrypted; anyone who
+  can read your files can read them.
+- **Session files are not trusted.** A file can be edited, or dropped into
+  the folder by something else, so it is read as input: only regular files
+  (no links, no pipes) of at most 2 MiB with the expected format are loaded,
+  anything else is left out of the picker, entries that are not a `user` or
+  `assistant` message with text are skipped, and every string is sanitized
+  again before it is shown in the picker or the tab. Nothing in a file is
+  executed, and a session is opened by its id, never by a path, so a name
+  cannot point outside `sessions_dir`.
+
+**With `safe_chat = false` nothing is saved and nothing can be resumed.**
+`ollama run` keeps the conversation inside its own process: it has no option
+to write a transcript or to start from one, and the plugin does not record
+the terminal. Chats started that way leave no session file, and the picker
+says that saved sessions need `safe_chat`. Inside `ollama run` you can still
+use Ollama's own `/save <name>` and `/load <name>`, which store the
+conversation as a model in Ollama, not as a session here.
+
+`list_sessions()` returns what the picker shows, for a picker of your own. To
+resume by hand:
+`python3 helpers/chat.py --sessions-dir ~/.ollama/sessions --resume <id>`
+(`--list-sessions` prints the ids).
 
 ## Troubleshooting
 
@@ -283,5 +346,7 @@ follow semantic versioning.
 Run `make check` before opening a pull request (it needs `lua`, `luac`,
 `curl` and `python3`). `make chat` runs only the chat client's tests; set
 `TEST_SEED` to replay a property-test run. If WezTerm is installed, run
-`make integration` to load the plugin with its real Lua API. Issues and PRs are
+`make integration` to load the plugin with its real Lua API, including the
+session list. `make http` also runs the session picker end to end (save,
+list, resume, delete) with the real chat helper against the fake server. Issues and PRs are
 welcome at [GitHub](https://github.com/KevinTCoughlin/wezterm-ollama).
