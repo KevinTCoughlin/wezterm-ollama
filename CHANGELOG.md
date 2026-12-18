@@ -5,6 +5,8 @@ All notable changes to this project are documented here. The project follows
 
 ## Unreleased
 
+## 1.1.0 - 2026-12-18
+
 ### Added
 
 - Saved sessions that work (#5). `save_sessions = true` used to bind a picker

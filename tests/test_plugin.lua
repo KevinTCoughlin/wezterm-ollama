@@ -105,7 +105,7 @@ end
 
 local plugin = dofile("plugin/init.lua")
 
-assert_equal(plugin._VERSION, "1.0.0", "version")
+assert_equal(plugin._VERSION, "1.1.0", "version")
 assert_equal(plugin.defaults.update_interval, 15000, "default status interval")
 
 local ok, message = pcall(plugin.fetch_models, { host = "file:///etc/passwd" })
