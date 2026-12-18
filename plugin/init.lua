@@ -34,7 +34,7 @@ local function find_repo_dir(source)
 end
 local repo_dir = find_repo_dir(select(2, ...))
 
-M._VERSION = "1.0.0"
+M._VERSION = "1.1.0"
 M._LICENSE = "MIT"
 M._URL = "https://github.com/KevinTCoughlin/wezterm-ollama"
 
