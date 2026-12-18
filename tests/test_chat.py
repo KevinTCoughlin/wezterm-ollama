@@ -1035,7 +1035,7 @@ class TerminalTest(unittest.TestCase):
         self.read_until(fd, b"tick tick", seen)
         os.write(fd, b"\x03")
         self.read_until(fd, b"^C", seen)
-        self.read_until(fd, b">>> ", seen, start=len(seen[0]))
+        self.read_until(fd, b">>> ", seen, start=seen[0].rindex(b"^C"))
         os.write(fd, b"/bye\r")
         self.assertEqual(self.wait_exit(pid, fd, seen), 0)
 
@@ -1046,7 +1046,7 @@ class TerminalTest(unittest.TestCase):
         os.write(fd, b"hi\r")
         self.read_until(fd, "\U0001f999".encode(), seen)
         self.read_until(fd, "iso \ufffd".encode(), seen)
-        self.read_until(fd, b">>> ", seen, start=len(seen[0]))
+        self.read_until(fd, b">>> ", seen, start=seen[0].rindex("iso \ufffd".encode()))
         os.write(fd, b"\x04")
         self.assertEqual(self.wait_exit(pid, fd, seen), 0)
         raw = seen[0]
@@ -1066,7 +1066,7 @@ class TerminalTest(unittest.TestCase):
         self.read_until(fd, b">>> ", seen)
         os.write(fd, b"first\r")
         self.read_until(fd, b"[1] first", seen)
-        self.read_until(fd, b">>> ", seen, start=len(seen[0]))
+        self.read_until(fd, b">>> ", seen, start=seen[0].rindex(b"[1] first"))
         os.write(fd, b"/bye\r")
         self.assertEqual(self.wait_exit(pid, fd, seen), 0)
         store = chat.SessionStore(directory)
