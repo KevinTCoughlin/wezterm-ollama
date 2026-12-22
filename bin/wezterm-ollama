@@ -457,7 +457,7 @@ for m in data["models"]:
 # Populates globals: STATUS_STATE ("running"|"stopped") and STATUS_MODELS (array)
 load_status() {
   local host="$1"
-  local ttl="$2"
+  local ttl=$((10#$2))
   local force_refresh="$3"
 
   STATUS_STATE="stopped"
@@ -536,7 +536,7 @@ load_status() {
 # Populates global: MODELS_ROWS (array of "name\tparams\tsize"). Returns 0 on success, 1 on failure.
 load_models() {
   local host="$1"
-  local ttl="$2"
+  local ttl=$((10#$2))
   local force_refresh="$3"
 
   MODELS_ROWS=()
