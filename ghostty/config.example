@@ -1,0 +1,42 @@
+# Ghostty 1.4.0+ example configuration for wezterm-ollama
+# Validate with: ghostty +validate-config --config-file=ghostty/config.example
+#
+# Requires `wezterm-ollama` on your PATH (install via `make install-cli`).
+# On macOS, Ghostty 1.4.0+ AppleScript (`macos-applescript = true`, the default)
+# lets `wezterm-ollama pick` / `chat` open new tabs or splits automatically.
+
+# Keep macOS AppleScript enabled for native tab/split launching
+macos-applescript = true
+
+# Leader keybindings mirroring WezTerm's LEADER (Ctrl+a) defaults:
+#   Ctrl+a i       -> interactive model picker (opens in a new Ghostty tab)
+#   Ctrl+a o       -> quick chat with default/running model (new Ghostty tab)
+#   Ctrl+a Shift+o -> resume a saved session
+#   Ctrl+a Ctrl+i  -> pick model and open in a right split
+keybind = ctrl+a>i=text:wezterm-ollama pick\n
+keybind = ctrl+a>o=text:wezterm-ollama chat\n
+keybind = ctrl+a>shift+o=text:wezterm-ollama sessions\n
+keybind = ctrl+a>ctrl+i=text:wezterm-ollama pick --target=ghostty-split-right\n
+
+# ---------------------------------------------------------------------------
+# Starship prompt status module (~/.config/starship.toml)
+# ---------------------------------------------------------------------------
+# Ghostty does not have a programmable status bar like WezTerm. Add a fast
+# cached Starship custom module (<5ms on cache hit) that appears only while
+# an Ollama model is loaded in memory:
+#
+#   format = """$directory$git_branch$git_status${custom.ollama}$cmd_duration$line_break$character"""
+#
+#   [custom.ollama]
+#   command = "wezterm-ollama status --format starship"
+#   when = "command -v wezterm-ollama >/dev/null 2>&1"
+#   format = "[$output]($style) "
+#   style = "#7aa2f7"
+#   shell = ["sh"]
+#
+# ---------------------------------------------------------------------------
+# Zsh / Bash integration (~/.zshrc or ~/.bashrc)
+# ---------------------------------------------------------------------------
+# Zero-fork shell helpers (preserves <60ms shell startup):
+#   Zsh:  source /path/to/wezterm-ollama/shell/wezterm-ollama.zsh
+#   Bash: source /path/to/wezterm-ollama/shell/wezterm-ollama.sh

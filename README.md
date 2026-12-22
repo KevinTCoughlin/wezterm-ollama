@@ -4,22 +4,102 @@
 [![Version](https://img.shields.io/github/v/tag/KevinTCoughlin/wezterm-ollama)](https://github.com/KevinTCoughlin/wezterm-ollama/releases)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-Wezterm plugin for [Ollama](https://ollama.ai) integration with model selection, status bar display, and quick chat.
+Ollama integration for **WezTerm**, **Ghostty 1.4.0+**, and **Zsh/Bash/POSIX shells** — with model selection, status display, quick chat, and session resume.
 
 ## Features
 
-- **Model Selector** - InputSelector dropdown with fuzzy search
-- **Status Bar** - Shows Ollama server status and currently loaded model
-- **Quick Chat** - One-key launch of your preferred model
-- **Safe Chat Tabs** - Model output is shown as plain text, so a model cannot
-  write your clipboard (OSC 52), plant links or retitle tabs
-- **Saved Sessions** (opt-in) - Chats are saved as they go; a picker reopens
-  one with its history, or deletes it
+- **WezTerm Lua Plugin** - Native `InputSelector` dropdown, right status bar, and `LEADER` keybindings
+- **Ghostty 1.4.0+ & Standalone CLI (`bin/wezterm-ollama`)** - Works in Ghostty (native macOS AppleScript tabs/splits & Linux `+new-tab`), WezTerm, or any terminal
+- **Fast Cached Starship Prompt** - `<5ms` disk-cached status module (`🦙 llama3.2`) that only shows when a model is loaded
+- **Zero-Fork Shell Helpers** - Zsh (`shell/wezterm-ollama.zsh`) and POSIX/Bash (`shell/wezterm-ollama.sh`) functions + optional ZLE widgets
+- **Safe Chat Tabs** - Model output is shown as plain text, so a model cannot write your clipboard (OSC 52), plant links or retitle tabs
+- **Saved Sessions** (opt-in) - Chats are saved as they go; a picker reopens one with its history, or deletes it
 - **Smart DateTime** - Compact date/time display for status bar
-- **Auto-Detection** - Automatically finds the Ollama binary
-- **Cross-Platform** - Works on macOS (Intel/Apple Silicon) and Linux
+- **Auto-Detection & Cross-Platform** - Automatically finds `ollama` on macOS (Intel/Apple Silicon) and Linux
 
-## Installation
+---
+
+## Ghostty 1.4.0+ & Shell Setup
+
+Ghostty uses a static configuration file without an embedded Lua runtime or status bar. `bin/wezterm-ollama` brings the full `wezterm-ollama` workflow to Ghostty and your shell with zero required dependencies beyond `curl` and standard POSIX tools (using `jq`/`python3`/`awk` for JSON and `fzf` with a `select` fallback).
+
+### 1. Install the CLI
+
+```bash
+git clone https://github.com/KevinTCoughlin/wezterm-ollama.git
+cd wezterm-ollama
+make install-cli   # installs to ~/.local/bin/wezterm-ollama (override with PREFIX=...)
+```
+
+Make sure `~/.local/bin` is on your `PATH`.
+
+### 2. Shell Integration (Zsh / Bash / POSIX)
+
+Both scripts define lazy functions with **zero subprocess forks at source time** (safe for `<60ms` shell startup).
+
+**Zsh (`~/.zshrc`):**
+
+```zsh
+source /path/to/wezterm-ollama/shell/wezterm-ollama.zsh
+
+# Optional ZLE keybindings (widgets are registered automatically in interactive shells):
+# bindkey '\eo' wezterm-ollama-pick-widget
+# bindkey '^Xo' wezterm-ollama-chat-widget
+```
+
+**Bash / POSIX (`~/.bashrc` or `~/.profile`):**
+
+```sh
+. /path/to/wezterm-ollama/shell/wezterm-ollama.sh
+```
+
+Provided helpers: `ollama-pick`, `ollama-chat`, `ollama-status`, `ollama-models`, `ollama-sessions`.
+
+### 3. Ghostty Keybindings (`~/.config/ghostty/config.ghostty`)
+
+See [`ghostty/config.example`](ghostty/config.example) for a validated Ghostty 1.4.0+ snippet:
+
+```ini
+macos-applescript = true
+
+keybind = ctrl+a>i=text:wezterm-ollama pick\n
+keybind = ctrl+a>o=text:wezterm-ollama chat\n
+keybind = ctrl+a>shift+o=text:wezterm-ollama sessions\n
+keybind = ctrl+a>ctrl+i=text:wezterm-ollama pick --target=ghostty-split-right\n
+```
+
+On macOS, `--target auto` (the default) detects Ghostty (`TERM_PROGRAM=ghostty`) and uses Ghostty 1.4.0's built-in AppleScript dictionary (`new tab in front window with configuration ...` / `split ... direction right|down`). On Linux Ghostty, it uses `ghostty +new-tab -e ...`.
+
+### 4. Starship Status Module (`~/.config/starship.toml`)
+
+```toml
+format = """$directory$git_branch$git_status${custom.ollama}$cmd_duration$line_break$character"""
+
+[custom.ollama]
+command = "wezterm-ollama status --format starship"
+when = "command -v wezterm-ollama >/dev/null 2>&1"
+format = "[$output]($style) "
+style = "#7aa2f7"
+shell = ["sh"]
+```
+
+When a model is loaded in `/api/ps`, Starship shows `🦙 <model>`. When idle or offline, `status --format starship` prints nothing and exits `0` (pass `--show-idle` or `--show-offline` to display those states).
+
+### CLI Reference
+
+| Command | Description |
+|---------|-------------|
+| `wezterm-ollama status [--format plain\|ansi\|starship\|json] [--show-idle] [--show-offline] [--refresh]` | Show Ollama server status and loaded model |
+| `wezterm-ollama models [--running] [--json] [--refresh]` | List installed or currently running models |
+| `wezterm-ollama pick [--target auto\|ghostty-tab\|ghostty-split-right\|ghostty-split-down\|wezterm-tab\|inplace] [--print]` | Pick a model (`fzf` or `select`) and launch `ollama run` |
+| `wezterm-ollama chat [model] [--target ...]` | Launch chat (`[model]` -> `$OLLAMA_MODEL` -> running -> first available) |
+| `wezterm-ollama sessions [--target ...] [--print]` | Pick a saved session in `WEZTERM_OLLAMA_SESSIONS_DIR` |
+
+**Environment variables:** `OLLAMA_HOST` (default `http://127.0.0.1:11434`), `OLLAMA_MODEL`, `WEZTERM_OLLAMA_CACHE_TTL` (defaults: `15`s status, `30`s models), `WEZTERM_OLLAMA_SESSIONS_DIR` (default `~/.ollama/sessions`), `WEZTERM_OLLAMA_PATH`, `WEZTERM_OLLAMA_ICON` (default `🦙`), `XDG_CACHE_HOME`.
+
+---
+
+## WezTerm Plugin Installation
 
 ### From GitHub (Recommended)
 
@@ -33,7 +113,7 @@ local ollama = wezterm.plugin.require("https://github.com/KevinTCoughlin/wezterm
 local ollama = wezterm.plugin.require("file:///absolute/path/to/wezterm-ollama")
 ```
 
-## Quick Start
+## WezTerm Quick Start
 
 ```lua
 local wezterm = require("wezterm")
@@ -48,7 +128,7 @@ ollama.apply_to_config(config)
 return config
 ```
 
-## Configuration
+## WezTerm Configuration
 
 ```lua
 ollama.apply_to_config(config, {
@@ -94,7 +174,7 @@ ollama.apply_to_config(config, {
 })
 ```
 
-## Status Bar Integration
+## WezTerm Status Bar Integration
 
 The plugin exports functions for composing status bar elements:
 
@@ -125,7 +205,7 @@ end)
 | `🦙 ● idle` | Server running, no model loaded |
 | `🦙 ○ off` | Server not running |
 
-## Custom Keybindings
+## Custom Keybindings (WezTerm)
 
 If you prefer custom keybindings instead of LEADER-based ones:
 
@@ -174,7 +254,7 @@ the environment WezTerm itself was started with. On macOS, WezTerm launched
 from the Dock or Finder does not see a value exported only in your shell
 profile; use `launchctl setenv OLLAMA_HOST ...` or set `host` explicitly.
 
-## API Reference
+## WezTerm Lua API Reference
 
 ### Functions
 
@@ -202,15 +282,16 @@ profile; use `launchctl setenv OLLAMA_HOST ...` or set `host` explicitly.
 
 ## Requirements
 
-- [Wezterm](https://wezterm.org) with plugin support
 - [Ollama](https://ollama.ai) installed and running
 - `curl` for API requests
 - Python 3.8 or later for chat tabs (standard library only), unless
   `safe_chat = false`
+- [WezTerm](https://wezterm.org) (for the Lua plugin) and/or [Ghostty 1.4.0+](https://ghostty.org) (for the CLI & shell integration)
+- Optional: `fzf` (for fuzzy selection in the CLI; falls back to numbered `select`) and `jq` or `python3` (falls back to POSIX `awk`)
 
 The API checks are synchronous, bounded to one or two seconds, and cached to
-avoid running a process on every status update. Set `update_interval` higher if
-the Ollama host is remote or slow.
+avoid running a process on every status update. Set `update_interval` (WezTerm)
+or `WEZTERM_OLLAMA_CACHE_TTL` (CLI) higher if the Ollama host is remote or slow.
 
 Model names and details from the server are shown in the status bar and the
 selector, where WezTerm interprets escape sequences, so names with control
@@ -305,7 +386,7 @@ resume by hand:
 
 ### Status shows "off" but Ollama is running
 
-The plugin uses `127.0.0.1` instead of `localhost` because macOS may resolve `localhost` to IPv6, which Ollama doesn't support for the `/api/ps` endpoint.
+The plugin and CLI default to `127.0.0.1` instead of `localhost` because macOS may resolve `localhost` to IPv6, which Ollama doesn't support for the `/api/ps` endpoint.
 
 ### Model selector shows no models
 
@@ -324,12 +405,18 @@ Chat tabs need Python 3. If it is not in `/opt/homebrew/bin`, `/usr/local/bin`,
 
 ### Ollama binary not found
 
-The plugin auto-detects common paths. If yours is different, specify it:
+The plugin and CLI auto-detect common paths. If yours is different, specify it:
 
 ```lua
+-- WezTerm
 ollama.apply_to_config(config, {
   ollama_path = "/path/to/ollama",
 })
+```
+
+```sh
+# CLI
+export WEZTERM_OLLAMA_PATH="/path/to/ollama"
 ```
 
 ## License
@@ -343,10 +430,4 @@ follow semantic versioning.
 
 ## Contributing
 
-Run `make check` before opening a pull request (it needs `lua`, `luac`,
-`curl` and `python3`). `make chat` runs only the chat client's tests; set
-`TEST_SEED` to replay a property-test run. If WezTerm is installed, run
-`make integration` to load the plugin with its real Lua API, including the
-session list. `make http` also runs the session picker end to end (save,
-list, resume, delete) with the real chat helper against the fake server. Issues and PRs are
-welcome at [GitHub](https://github.com/KevinTCoughlin/wezterm-ollama).
+Run `make check` before opening a pull request (runs Lua syntax/unit tests, CLI tests, HTTP tests, and chat tests; needs `lua`, `luac`/`luajit`, `curl`, and `python3`). `make chat` runs only the chat client's tests; set `TEST_SEED` to replay a property-test run. If WezTerm is installed, run `make integration` to load the plugin with its real Lua API, including the session list. `make http` also runs the session picker end to end (save, list, resume, delete) with the real chat helper against the fake server. Issues and PRs are welcome at [GitHub](https://github.com/KevinTCoughlin/wezterm-ollama).

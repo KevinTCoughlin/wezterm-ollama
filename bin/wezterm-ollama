@@ -1,0 +1,1419 @@
+#!/usr/bin/env bash
+# wezterm-ollama: Terminal-agnostic CLI for Ollama integration
+# Works with Ghostty 1.4.0+, WezTerm, Starship, zsh, bash, and POSIX shells.
+# Compatible with macOS Bash 3.2+ and modern Bash/Linux.
+# https://github.com/KevinTCoughlin/wezterm-ollama
+
+set -u
+
+VERSION="1.0.0"
+DEFAULT_HOST="http://127.0.0.1:11434"
+DEFAULT_ICON="🦙"
+DEFAULT_STATUS_TTL=15
+DEFAULT_MODELS_TTL=30
+
+# ---------------------------------------------------------------------------
+# Helpers (zero-fork hot path where possible for <5ms Starship cache hits)
+# ---------------------------------------------------------------------------
+
+set_now_epoch() {
+  if [[ -n "${EPOCHSECONDS:-}" ]]; then
+    NOW_EPOCH="$EPOCHSECONDS"
+  elif (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 2) )); then
+    printf -v NOW_EPOCH '%(%s)T' -1
+  else
+    NOW_EPOCH="$(date +%s)"
+  fi
+}
+
+die() {
+  printf 'wezterm-ollama: %s\n' "$*" >&2
+  exit 1
+}
+
+warn() {
+  printf 'wezterm-ollama: %s\n' "$*" >&2
+}
+
+# Sets global NORMALIZED_HOST (zero-fork hot path; calls die directly in main shell).
+set_normalized_host() {
+  local raw="${1:-$DEFAULT_HOST}"
+  if [[ -z "$raw" ]]; then
+    raw="$DEFAULT_HOST"
+  fi
+
+  # Strip leading/trailing whitespace
+  raw="${raw#"${raw%%[![:space:]]*}"}"
+  raw="${raw%"${raw##*[![:space:]]}"}"
+
+  if [[ -z "$raw" ]]; then
+    die "OLLAMA_HOST must be a non-empty HTTP(S) URL"
+  fi
+
+  # Reject control characters or whitespace inside host URL
+  case "$raw" in
+    *[[:space:]]*)
+      die "OLLAMA_HOST must not contain whitespace"
+      ;;
+  esac
+
+  if [[ "$raw" == *"://"* ]]; then
+    case "$raw" in
+      http://*|https://*) ;;
+      *)
+        die "OLLAMA_HOST must use http:// or https://"
+        ;;
+    esac
+  else
+    # Match Ollama CLI convention (e.g. OLLAMA_HOST=127.0.0.1:11434)
+    raw="http://$raw"
+  fi
+
+  local after_scheme="${raw#*://}"
+  if [[ -z "$after_scheme" || "$after_scheme" == /* ]]; then
+    die "OLLAMA_HOST must include a hostname"
+  fi
+
+  # Strip trailing slashes
+  while [[ "$raw" == */ ]]; do
+    raw="${raw%/}"
+  done
+
+  NORMALIZED_HOST="$raw"
+}
+
+# Sets global HOST_CACHE_KEY (zero-fork).
+set_host_cache_key() {
+  local key="$1"
+  key="${key//_/_u_}"
+  key="${key//:/_c_}"
+  key="${key//\//_s_}"
+  key="${key//[^a-zA-Z0-9._-]/_x_}"
+  HOST_CACHE_KEY="$key"
+}
+
+# Sets global EXPANDED_PATH (zero-fork).
+set_expanded_home() {
+  local path="$1"
+  # shellcheck disable=SC2088
+  if [[ "$path" == "~" ]]; then
+    if [[ -z "${HOME:-}" ]]; then
+      die "HOME must be set to expand sessions_dir"
+    fi
+    EXPANDED_PATH="$HOME"
+  elif [[ "$path" == "~/"* ]]; then
+    if [[ -z "${HOME:-}" ]]; then
+      die "HOME must be set to expand sessions_dir"
+    fi
+    EXPANDED_PATH="${HOME}${path#\~}"
+  else
+    EXPANDED_PATH="$path"
+  fi
+}
+
+# Sets global SESSIONS_DIR (zero-fork).
+set_sessions_dir() {
+  local raw="${WEZTERM_OLLAMA_SESSIONS_DIR:-${HOME:-}/.ollama/sessions}"
+  set_expanded_home "$raw"
+  if [[ -z "$EXPANDED_PATH" || "$EXPANDED_PATH" == -* ]]; then
+    die "WEZTERM_OLLAMA_SESSIONS_DIR must be a non-empty path"
+  fi
+  SESSIONS_DIR="$EXPANDED_PATH"
+}
+
+validate_ttl() {
+  local val="$1"
+  local name="$2"
+  case "$val" in
+    ''|*[!0-9]*)
+      die "$name must be a non-negative integer"
+      ;;
+  esac
+}
+
+detect_ollama_bin() {
+  if [[ -n "${WEZTERM_OLLAMA_PATH:-}" ]]; then
+    printf '%s' "$WEZTERM_OLLAMA_PATH"
+    return
+  fi
+  local p
+  for p in /opt/homebrew/bin/ollama /usr/local/bin/ollama /usr/bin/ollama; do
+    if [[ -x "$p" ]]; then
+      printf '%s' "$p"
+      return
+    fi
+  done
+  if command -v ollama >/dev/null 2>&1; then
+    command -v ollama
+    return
+  fi
+  printf '%s' "ollama"
+}
+
+# Drop the ":tag" suffix for display while preserving registry ports
+# (e.g. localhost:5000/library/llama3:latest -> localhost:5000/library/llama3).
+# Sets global DISPLAY_NAME (zero-fork).
+set_display_name() {
+  local model="$1"
+  local after_colon="${model##*:}"
+  local before_colon="${model%:*}"
+  if [[ "$model" == *:* && -n "$before_colon" && "$after_colon" != */* ]]; then
+    DISPLAY_NAME="$before_colon"
+  else
+    DISPLAY_NAME="$model"
+  fi
+}
+
+format_size() {
+  local bytes="${1:-0}"
+  case "$bytes" in
+    ''|0|*[!0-9]*) return 0 ;;
+  esac
+  awk -v b="$bytes" 'BEGIN {
+    gb = b / 1073741824.0;
+    if (gb >= 1.0) {
+      printf "%.1fGB", gb;
+    } else {
+      printf "%.0fMB", b / 1048576.0;
+    }
+  }'
+}
+
+json_escape() {
+  local s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  s="${s//$'\t'/\\t}"
+  s="${s//$'\r'/\\r}"
+  s="${s//$'\n'/\\n}"
+  printf '%s' "$s"
+}
+
+shell_quote() {
+  local s="$1"
+  local q="'"
+  local sq="'\\''"
+  printf "'%s'" "${s//$q/$sq}"
+}
+
+# ---------------------------------------------------------------------------
+# HTTP + JSON Parsing (jq -> python3 -> pure POSIX awk fallback)
+# ---------------------------------------------------------------------------
+
+fetch_endpoint() {
+  local host="$1"
+  local path="$2"
+  local connect_timeout="${3:-1}"
+  local max_time="${4:-2}"
+
+  if ! command -v curl >/dev/null 2>&1; then
+    warn "curl not found in PATH"
+    return 1
+  fi
+
+  curl --fail --silent --show-error \
+    --connect-timeout "$connect_timeout" \
+    --max-time "$max_time" \
+    -- "${host}${path}" 2>/dev/null
+}
+
+# Parse /api/ps JSON -> one running model name per line (deduplicated).
+# Exits non-zero if input is invalid JSON or missing a "models" array.
+parse_ps_json() {
+  local parser="${WEZTERM_OLLAMA_JSON_PARSER:-auto}"
+
+  if [[ "$parser" == "jq" || ( "$parser" == "auto" && -n "$(command -v jq 2>/dev/null || true)" ) ]]; then
+    jq -rs '
+      if length != 1 or (.[0] | type) != "object" or (.[0].models | type) != "array" then
+        error("missing models array")
+      else .[0] end
+      | reduce .models[] as $m ([];
+          if ($m | type) == "object" then
+            ($m.name // $m.model) as $n
+            | if ($n | type) == "string" and ($n | length) > 0 and (index($n) | not) then
+                . + [$n]
+              else . end
+          else . end
+        )
+      | .[]
+    ' 2>/dev/null
+    return $?
+  fi
+
+  if [[ "$parser" == "python3" || ( "$parser" == "auto" && -n "$(command -v python3 2>/dev/null || true)" ) ]]; then
+    python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+if not isinstance(data, dict) or not isinstance(data.get("models"), list):
+    sys.exit(1)
+seen = set()
+for m in data["models"]:
+    if isinstance(m, dict):
+        name = m.get("name") or m.get("model")
+        if isinstance(name, str) and name and name not in seen:
+            seen.add(name)
+            print(name)
+' 2>/dev/null
+    return $?
+  fi
+
+  # Pure POSIX awk fallback
+  awk '
+  { src = src $0 "\n" }
+  END {
+    len = length(src)
+    if (len == 0) exit 1
+
+    # Validate top-level object with "models": [...]
+    if (match(src, /"models"[[:space:]]*:[[:space:]]*\[/) == 0) exit 1
+    pos = RSTART + RLENGTH
+
+    depth = 0
+    in_str = 0
+    esc = 0
+    obj_start = 0
+
+    for (i = pos; i <= len; i++) {
+      c = substr(src, i, 1)
+      if (in_str) {
+        if (esc) { esc = 0 }
+        else if (c == "\\") { esc = 1 }
+        else if (c == "\"") { in_str = 0 }
+        continue
+      }
+      if (c == "\"") { in_str = 1; continue }
+      if (c == "{") {
+        if (depth == 0) obj_start = i
+        depth++
+      } else if (c == "}") {
+        depth--
+        if (depth == 0 && obj_start > 0) {
+          obj = substr(src, obj_start, i - obj_start + 1)
+          name = extract_str(obj, "name")
+          if (name == "") name = extract_str(obj, "model")
+          if (name != "" && !(name in seen)) {
+            seen[name] = 1
+            print name
+          }
+          obj_start = 0
+        }
+      } else if (c == "]" && depth == 0) {
+        exit 0
+      }
+    }
+    exit 1
+  }
+  function extract_str(s, key,    pat, rest, out, j, ch, e) {
+    pat = "\"" key "\"[[:space:]]*:[[:space:]]*\""
+    if (match(s, pat) == 0) return ""
+    rest = substr(s, RSTART + RLENGTH)
+    out = ""
+    e = 0
+    for (j = 1; j <= length(rest); j++) {
+      ch = substr(rest, j, 1)
+      if (e) { out = out ch; e = 0 }
+      else if (ch == "\\") { e = 1 }
+      else if (ch == "\"") { return out }
+      else { out = out ch }
+    }
+    return ""
+  }
+  ' 2>/dev/null
+}
+
+# Parse /api/tags JSON -> tab-separated lines: name<TAB>params<TAB>size
+# Exits non-zero if input is invalid JSON or missing a "models" array.
+parse_tags_json() {
+  local parser="${WEZTERM_OLLAMA_JSON_PARSER:-auto}"
+
+  if [[ "$parser" == "jq" || ( "$parser" == "auto" && -n "$(command -v jq 2>/dev/null || true)" ) ]]; then
+    jq -rs '
+      if length != 1 or (.[0] | type) != "object" or (.[0].models | type) != "array" then
+        error("missing models array")
+      else .[0] end
+      | .models
+      | map(select(type == "object"))
+      | reduce .[] as $m ([];
+          ($m.name // $m.model) as $n
+          | if ($n | type) == "string" and ($n | length) > 0 and (any(.[]; .name == $n) | not) then
+              . + [{
+                name: $n,
+                params: (if ($m.details | type) == "object" and ($m.details.parameter_size | type) == "string" then $m.details.parameter_size else "" end),
+                size: (if ($m.size | type) == "number" then ($m.size | floor) else 0 end)
+              }]
+            else . end
+        )
+      | .[]
+      | "\(.name)\t\(.params)\t\(.size)"
+    ' 2>/dev/null
+    return $?
+  fi
+
+  if [[ "$parser" == "python3" || ( "$parser" == "auto" && -n "$(command -v python3 2>/dev/null || true)" ) ]]; then
+    python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+if not isinstance(data, dict) or not isinstance(data.get("models"), list):
+    sys.exit(1)
+seen = set()
+for m in data["models"]:
+    if not isinstance(m, dict):
+        continue
+    name = m.get("name") or m.get("model")
+    if not isinstance(name, str) or not name or name in seen:
+        continue
+    seen.add(name)
+    details = m.get("details") if isinstance(m.get("details"), dict) else {}
+    params = details.get("parameter_size") if isinstance(details.get("parameter_size"), str) else ""
+    size = m.get("size") if isinstance(m.get("size"), (int, float)) and not isinstance(m.get("size"), bool) else 0
+    print(f"{name}\t{params}\t{int(size)}")
+' 2>/dev/null
+    return $?
+  fi
+
+  # Pure POSIX awk fallback
+  awk '
+  { src = src $0 "\n" }
+  END {
+    len = length(src)
+    if (len == 0) exit 1
+
+    if (match(src, /"models"[[:space:]]*:[[:space:]]*\[/) == 0) exit 1
+    pos = RSTART + RLENGTH
+
+    depth = 0
+    in_str = 0
+    esc = 0
+    obj_start = 0
+
+    for (i = pos; i <= len; i++) {
+      c = substr(src, i, 1)
+      if (in_str) {
+        if (esc) { esc = 0 }
+        else if (c == "\\") { esc = 1 }
+        else if (c == "\"") { in_str = 0 }
+        continue
+      }
+      if (c == "\"") { in_str = 1; continue }
+      if (c == "{") {
+        if (depth == 0) obj_start = i
+        depth++
+      } else if (c == "}") {
+        depth--
+        if (depth == 0 && obj_start > 0) {
+          obj = substr(src, obj_start, i - obj_start + 1)
+          name = extract_str(obj, "name")
+          if (name == "") name = extract_str(obj, "model")
+          if (name != "" && !(name in seen)) {
+            seen[name] = 1
+            params = extract_str(obj, "parameter_size")
+            size = extract_num(obj, "size")
+            if (size == "") size = "0"
+            printf "%s\t%s\t%s\n", name, params, size
+          }
+          obj_start = 0
+        }
+      } else if (c == "]" && depth == 0) {
+        exit 0
+      }
+    }
+    exit 1
+  }
+  function extract_str(s, key,    pat, rest, out, j, ch, e) {
+    pat = "\"" key "\"[[:space:]]*:[[:space:]]*\""
+    if (match(s, pat) == 0) return ""
+    rest = substr(s, RSTART + RLENGTH)
+    out = ""
+    e = 0
+    for (j = 1; j <= length(rest); j++) {
+      ch = substr(rest, j, 1)
+      if (e) { out = out ch; e = 0 }
+      else if (ch == "\\") { e = 1 }
+      else if (ch == "\"") { return out }
+      else { out = out ch }
+    }
+    return ""
+  }
+  function extract_num(s, key,    pat, rest) {
+    pat = "\"" key "\"[[:space:]]*:[[:space:]]*[0-9]+"
+    if (match(s, pat) == 0) return ""
+    rest = substr(s, RSTART, RLENGTH)
+    sub(/.*:[[:space:]]*/, "", rest)
+    return rest
+  }
+  ' 2>/dev/null
+}
+
+# ---------------------------------------------------------------------------
+# Disk Cache (keyed by normalized host)
+# ---------------------------------------------------------------------------
+
+# Populates globals: STATUS_STATE ("running"|"stopped") and STATUS_MODELS (array)
+load_status() {
+  local host="$1"
+  local ttl="$2"
+  local force_refresh="$3"
+
+  STATUS_STATE="stopped"
+  STATUS_MODELS=()
+
+  local cache_dir="${XDG_CACHE_HOME:-${HOME:-/tmp}/.cache}/wezterm-ollama"
+  set_host_cache_key "$host"
+  local cache_file="${cache_dir}/status-${HOST_CACHE_KEY}.cache"
+  set_now_epoch
+  local now="$NOW_EPOCH"
+  local cached_ts line
+
+  if [[ "$force_refresh" != "1" && "$ttl" -gt 0 && -r "$cache_file" ]]; then
+    local cached_state=""
+    local cached_models=()
+    local line_num=0
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      line_num=$((line_num + 1))
+      if (( line_num == 1 )); then
+        cached_ts="$line"
+      elif (( line_num == 2 )); then
+        cached_state="$line"
+      elif [[ -n "$line" ]]; then
+        cached_models[${#cached_models[@]}]="$line"
+      fi
+    done < "$cache_file"
+
+    case "${cached_ts:-}" in
+      ''|*[!0-9]*) ;;
+      *)
+        if [[ -n "$cached_state" ]] && (( now >= cached_ts && (now - cached_ts) < ttl )); then
+          STATUS_STATE="$cached_state"
+          if (( ${#cached_models[@]} > 0 )); then
+            STATUS_MODELS=("${cached_models[@]}")
+          fi
+          return 0
+        fi
+        ;;
+    esac
+  fi
+
+  local body parsed
+  if body="$(fetch_endpoint "$host" "/api/ps" 1 2)" && parsed="$(printf '%s' "$body" | parse_ps_json)"; then
+    STATUS_STATE="running"
+    if [[ -n "$parsed" ]]; then
+      while IFS= read -r line; do
+        if [[ -n "$line" ]]; then
+          STATUS_MODELS[${#STATUS_MODELS[@]}]="$line"
+        fi
+      done <<< "$parsed"
+    fi
+  else
+    STATUS_STATE="stopped"
+    STATUS_MODELS=()
+  fi
+
+  if [[ ! -d "$cache_dir" ]]; then
+    mkdir -p "$cache_dir" 2>/dev/null || true
+  fi
+  if [[ -d "$cache_dir" && -w "$cache_dir" ]]; then
+    local tmp_file="${cache_file}.tmp.$$"
+    if {
+      printf '%s\n' "$now"
+      printf '%s\n' "$STATUS_STATE"
+      if (( ${#STATUS_MODELS[@]} > 0 )); then
+        printf '%s\n' "${STATUS_MODELS[@]}"
+      fi
+    } > "$tmp_file" 2>/dev/null; then
+      mv -f "$tmp_file" "$cache_file" 2>/dev/null || rm -f "$tmp_file" 2>/dev/null
+    else
+      rm -f "$tmp_file" 2>/dev/null
+    fi
+  fi
+}
+
+# Populates global: MODELS_ROWS (array of "name\tparams\tsize"). Returns 0 on success, 1 on failure.
+load_models() {
+  local host="$1"
+  local ttl="$2"
+  local force_refresh="$3"
+
+  MODELS_ROWS=()
+
+  local cache_dir="${XDG_CACHE_HOME:-${HOME:-/tmp}/.cache}/wezterm-ollama"
+  set_host_cache_key "$host"
+  local cache_file="${cache_dir}/models-${HOST_CACHE_KEY}.cache"
+  set_now_epoch
+  local now="$NOW_EPOCH"
+  local cached_ts line
+
+  if [[ "$force_refresh" != "1" && "$ttl" -gt 0 && -r "$cache_file" ]]; then
+    local cached_rows=()
+    local line_num=0
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      line_num=$((line_num + 1))
+      if (( line_num == 1 )); then
+        cached_ts="$line"
+      elif [[ -n "$line" ]]; then
+        cached_rows[${#cached_rows[@]}]="$line"
+      fi
+    done < "$cache_file"
+
+    case "${cached_ts:-}" in
+      ''|*[!0-9]*) ;;
+      *)
+        if (( ${#cached_rows[@]} > 0 && now >= cached_ts && (now - cached_ts) < ttl )); then
+          MODELS_ROWS=("${cached_rows[@]}")
+          return 0
+        fi
+        ;;
+    esac
+  fi
+
+  local body parsed
+  if body="$(fetch_endpoint "$host" "/api/tags" 1 2)" && parsed="$(printf '%s' "$body" | parse_tags_json)"; then
+    if [[ -n "$parsed" ]]; then
+      while IFS= read -r line; do
+        if [[ -n "$line" ]]; then
+          MODELS_ROWS[${#MODELS_ROWS[@]}]="$line"
+        fi
+      done <<< "$parsed"
+    fi
+  else
+    MODELS_ROWS=()
+    return 1
+  fi
+
+  if [[ ! -d "$cache_dir" ]]; then
+    mkdir -p "$cache_dir" 2>/dev/null || true
+  fi
+  if [[ -d "$cache_dir" && -w "$cache_dir" ]]; then
+    local tmp_file="${cache_file}.tmp.$$"
+    if {
+      printf '%s\n' "$now"
+      if (( ${#MODELS_ROWS[@]} > 0 )); then
+        printf '%s\n' "${MODELS_ROWS[@]}"
+      fi
+    } > "$tmp_file" 2>/dev/null; then
+      mv -f "$tmp_file" "$cache_file" 2>/dev/null || rm -f "$tmp_file" 2>/dev/null
+    else
+      rm -f "$tmp_file" 2>/dev/null
+    fi
+  fi
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# Interactive Picker (fzf -> bash select fallback)
+# ---------------------------------------------------------------------------
+
+# Args: prompt_text, followed by "id<TAB>label" entries
+# Prints chosen id to stdout. Returns 0 on selection or cancel (empty stdout).
+pick_item() {
+  local prompt="$1"
+  shift
+  local items=("$@")
+
+  if (( ${#items[@]} == 0 )); then
+    return 1
+  fi
+
+  if [[ "${WEZTERM_OLLAMA_NO_FZF:-0}" != "1" ]] && command -v fzf >/dev/null 2>&1; then
+    local chosen
+    chosen="$(printf '%s\n' "${items[@]}" | fzf --delimiter=$'\t' --with-nth=2 --prompt="${prompt} > " --height=40% --reverse --border)" || return 0
+    printf '%s' "${chosen%%$'\t'*}"
+    return 0
+  fi
+
+  local ids=()
+  local labels=()
+  local entry
+  for entry in "${items[@]}"; do
+    ids[${#ids[@]}]="${entry%%$'\t'*}"
+    labels[${#labels[@]}]="${entry#*$'\t'}"
+  done
+
+  printf '%s\n' "$prompt" >&2
+  local i
+  for (( i = 0; i < ${#labels[@]}; i++ )); do
+    printf '  %d) %s\n' $((i + 1)) "${labels[$i]}" >&2
+  done
+
+  local reply=""
+  printf 'Enter number (empty to cancel): ' >&2
+  if ! IFS= read -r reply; then
+    return 0
+  fi
+  if [[ -z "$reply" ]]; then
+    return 0
+  fi
+  case "$reply" in
+    *[!0-9]*)
+      die "invalid selection: $reply"
+      ;;
+  esac
+  if (( reply < 1 || reply > ${#ids[@]} )); then
+    die "selection out of range: $reply"
+  fi
+  printf '%s' "${ids[$((reply - 1))]}"
+}
+
+# ---------------------------------------------------------------------------
+# Target Launcher (Ghostty 1.4.0 AppleScript / Linux CLI / WezTerm / inplace)
+# ---------------------------------------------------------------------------
+
+detect_os() {
+  if [[ -n "${WEZTERM_OLLAMA_OS:-}" ]]; then
+    printf '%s' "$WEZTERM_OLLAMA_OS"
+  else
+    uname -s
+  fi
+}
+
+resolve_target() {
+  local target="$1"
+  if [[ "$target" != "auto" ]]; then
+    printf '%s' "$target"
+    return
+  fi
+
+  local os_name
+  os_name="$(detect_os)"
+
+  if [[ "${TERM_PROGRAM:-}" == "ghostty" || -n "${GHOSTTY_RESOURCES_DIR:-}" ]]; then
+    if [[ "$os_name" == "Darwin" ]]; then
+      printf '%s' "ghostty-tab"
+    elif command -v ghostty >/dev/null 2>&1; then
+      printf '%s' "ghostty-tab"
+    else
+      printf '%s' "inplace"
+    fi
+  elif [[ "${TERM_PROGRAM:-}" == "WezTerm" || -n "${WEZTERM_PANE:-}" ]]; then
+    if command -v wezterm >/dev/null 2>&1; then
+      printf '%s' "wezterm-tab"
+    else
+      printf '%s' "inplace"
+    fi
+  else
+    printf '%s' "inplace"
+  fi
+}
+
+launch_ghostty_macos() {
+  local mode="$1" # tab | split-right | split-down
+  local cmd_str="$2"
+  local cwd="$3"
+  local env_model="$4"
+  local env_host="$5"
+
+  if ! command -v osascript >/dev/null 2>&1; then
+    die "osascript not found; cannot control Ghostty on macOS"
+  fi
+
+  # Arguments are passed via `on run argv` rather than string interpolation
+  # so quotes, backslashes, or spaces cannot inject AppleScript code.
+  case "$mode" in
+    tab)
+      osascript - "$cmd_str" "$cwd" "$env_model" "$env_host" <<'APPLESCRIPT'
+on run argv
+  set cmdStr to item 1 of argv
+  set cwdStr to item 2 of argv
+  set envModel to item 3 of argv
+  set envHost to item 4 of argv
+  tell application "Ghostty"
+    set cfg to new surface configuration
+    set command of cfg to cmdStr
+    set initial working directory of cfg to cwdStr
+    set environment variables of cfg to {envModel, envHost}
+    if (count of windows) > 0 then
+      new tab in front window with configuration cfg
+    else
+      new window with configuration cfg
+    end if
+  end tell
+end run
+APPLESCRIPT
+      ;;
+    split-right)
+      osascript - "$cmd_str" "$cwd" "$env_model" "$env_host" <<'APPLESCRIPT'
+on run argv
+  set cmdStr to item 1 of argv
+  set cwdStr to item 2 of argv
+  set envModel to item 3 of argv
+  set envHost to item 4 of argv
+  tell application "Ghostty"
+    set cfg to new surface configuration
+    set command of cfg to cmdStr
+    set initial working directory of cfg to cwdStr
+    set environment variables of cfg to {envModel, envHost}
+    if (count of windows) > 0 then
+      set term to focused terminal of selected tab of front window
+      split term direction right with configuration cfg
+    else
+      new window with configuration cfg
+    end if
+  end tell
+end run
+APPLESCRIPT
+      ;;
+    split-down)
+      osascript - "$cmd_str" "$cwd" "$env_model" "$env_host" <<'APPLESCRIPT'
+on run argv
+  set cmdStr to item 1 of argv
+  set cwdStr to item 2 of argv
+  set envModel to item 3 of argv
+  set envHost to item 4 of argv
+  tell application "Ghostty"
+    set cfg to new surface configuration
+    set command of cfg to cmdStr
+    set initial working directory of cfg to cwdStr
+    set environment variables of cfg to {envModel, envHost}
+    if (count of windows) > 0 then
+      set term to focused terminal of selected tab of front window
+      split term direction down with configuration cfg
+    else
+      new window with configuration cfg
+    end if
+  end tell
+end run
+APPLESCRIPT
+      ;;
+    *)
+      die "unsupported Ghostty launch mode: $mode"
+      ;;
+  esac
+}
+
+launch_model() {
+  local model="$1"
+  local requested_target="$2"
+  local host="$3"
+
+  local target ollama_bin os_name cwd cmd_str env_model env_host
+  target="$(resolve_target "$requested_target")"
+  ollama_bin="$(detect_ollama_bin)"
+  os_name="$(detect_os)"
+  cwd="$PWD"
+  env_model="OLLAMA_MODEL=${model}"
+  env_host="OLLAMA_HOST=${host}"
+
+  # Ghostty runs `command` with args through `/bin/sh -c`, so shell-quote each arg safely.
+  cmd_str="$(shell_quote "$ollama_bin") 'run' $(shell_quote "$model")"
+
+  case "$target" in
+    ghostty-tab)
+      if [[ "$os_name" == "Darwin" ]]; then
+        launch_ghostty_macos "tab" "$cmd_str" "$cwd" "$env_model" "$env_host"
+      elif command -v ghostty >/dev/null 2>&1; then
+        OLLAMA_MODEL="$model" OLLAMA_HOST="$host" ghostty +new-tab -e "$ollama_bin" run "$model"
+      else
+        warn "ghostty CLI not found; falling back to inplace"
+        OLLAMA_MODEL="$model" OLLAMA_HOST="$host" exec "$ollama_bin" run "$model"
+      fi
+      ;;
+    ghostty-split-right)
+      if [[ "$os_name" == "Darwin" ]]; then
+        launch_ghostty_macos "split-right" "$cmd_str" "$cwd" "$env_model" "$env_host"
+      else
+        warn "ghostty-split-right requires macOS Ghostty AppleScript; falling back to inplace"
+        OLLAMA_MODEL="$model" OLLAMA_HOST="$host" exec "$ollama_bin" run "$model"
+      fi
+      ;;
+    ghostty-split-down)
+      if [[ "$os_name" == "Darwin" ]]; then
+        launch_ghostty_macos "split-down" "$cmd_str" "$cwd" "$env_model" "$env_host"
+      else
+        warn "ghostty-split-down requires macOS Ghostty AppleScript; falling back to inplace"
+        OLLAMA_MODEL="$model" OLLAMA_HOST="$host" exec "$ollama_bin" run "$model"
+      fi
+      ;;
+    wezterm-tab)
+      if command -v wezterm >/dev/null 2>&1; then
+        wezterm cli spawn --cwd "$cwd" -- env "$env_model" "$env_host" "$ollama_bin" run "$model"
+      else
+        warn "wezterm CLI not found; falling back to inplace"
+        OLLAMA_MODEL="$model" OLLAMA_HOST="$host" exec "$ollama_bin" run "$model"
+      fi
+      ;;
+    inplace)
+      OLLAMA_MODEL="$model" OLLAMA_HOST="$host" exec "$ollama_bin" run "$model"
+      ;;
+    *)
+      die "unknown target: $target (expected auto|ghostty-tab|ghostty-split-right|ghostty-split-down|wezterm-tab|inplace)"
+      ;;
+  esac
+}
+
+validate_target() {
+  case "$1" in
+    auto|ghostty-tab|ghostty-split-right|ghostty-split-down|wezterm-tab|inplace) ;;
+    *)
+      die "unknown target: $1 (expected auto|ghostty-tab|ghostty-split-right|ghostty-split-down|wezterm-tab|inplace)"
+      ;;
+  esac
+}
+
+# ---------------------------------------------------------------------------
+# Subcommands
+# ---------------------------------------------------------------------------
+
+cmd_status() {
+  local format="plain"
+  local show_idle=0
+  local show_offline=0
+  local refresh=0
+
+  while (( $# > 0 )); do
+    case "$1" in
+      --format|-f)
+        (( $# >= 2 )) || die "--format requires an argument"
+        format="$2"
+        shift 2
+        ;;
+      --format=*)
+        format="${1#--format=}"
+        shift
+        ;;
+      --show-idle)
+        show_idle=1
+        shift
+        ;;
+      --show-offline)
+        show_offline=1
+        shift
+        ;;
+      --refresh)
+        refresh=1
+        shift
+        ;;
+      -h|--help)
+        cat <<'EOF'
+Usage: wezterm-ollama status [options]
+
+Options:
+  --format, -f <fmt>   Output format: plain | ansi | starship | json (default: plain)
+  --show-idle          In starship format, show idle indicator when server has no loaded model
+  --show-offline       In starship format, show offline indicator when server is stopped
+  --refresh            Bypass cache and query Ollama immediately
+EOF
+        return 0
+        ;;
+      *)
+        die "unknown option for status: $1"
+        ;;
+    esac
+  done
+
+  case "$format" in
+    plain|ansi|starship|json) ;;
+    *) die "unknown status format: $format (expected plain|ansi|starship|json)" ;;
+  esac
+
+  local host ttl icon
+  set_normalized_host "${OLLAMA_HOST:-}"
+  host="$NORMALIZED_HOST"
+  ttl="${WEZTERM_OLLAMA_CACHE_TTL:-$DEFAULT_STATUS_TTL}"
+  validate_ttl "$ttl" "WEZTERM_OLLAMA_CACHE_TTL"
+  icon="${WEZTERM_OLLAMA_ICON:-$DEFAULT_ICON}"
+
+  load_status "$host" "$ttl" "$refresh"
+
+  local first_model="" disp=""
+  if (( ${#STATUS_MODELS[@]} > 0 )); then
+    first_model="${STATUS_MODELS[0]}"
+    set_display_name "$first_model"
+    disp="$DISPLAY_NAME"
+  fi
+
+  case "$format" in
+    starship)
+      if [[ "$STATUS_STATE" == "running" ]]; then
+        if [[ -n "$disp" ]]; then
+          printf '%s %s\n' "$icon" "$disp"
+        elif (( show_idle )); then
+          printf '%s idle\n' "$icon"
+        fi
+      elif (( show_offline )); then
+        printf '%s off\n' "$icon"
+      fi
+      ;;
+    plain)
+      if [[ "$STATUS_STATE" == "running" ]]; then
+        if [[ -n "$disp" ]]; then
+          printf '%s ● %s\n' "$icon" "$disp"
+        else
+          printf '%s ● idle\n' "$icon"
+        fi
+      else
+        printf '%s ○ off\n' "$icon"
+      fi
+      ;;
+    ansi)
+      local c_model=$'\033[38;2;122;162;247m'
+      local c_run=$'\033[38;2;158;206;106m'
+      local c_stop=$'\033[38;2;247;118;142m'
+      local c_sep=$'\033[38;2;86;95;137m'
+      local c_reset=$'\033[0m'
+      if [[ "$STATUS_STATE" == "running" ]]; then
+        if [[ -n "$disp" ]]; then
+          printf '%s%s %s● %s%s%s\n' "$c_model" "$icon" "$c_run" "$c_model" "$disp" "$c_reset"
+        else
+          printf '%s%s %s● %sidle%s\n' "$c_model" "$icon" "$c_run" "$c_sep" "$c_reset"
+        fi
+      else
+        printf '%s%s %s○ off%s\n' "$c_model" "$icon" "$c_stop" "$c_reset"
+      fi
+      ;;
+    json)
+      local json_models="" m
+      if (( ${#STATUS_MODELS[@]} > 0 )); then
+        for m in "${STATUS_MODELS[@]}"; do
+          if [[ -n "$json_models" ]]; then
+            json_models="${json_models},"
+          fi
+          json_models="${json_models}\"$(json_escape "$m")\""
+        done
+      fi
+      local model_field="null" disp_field="null"
+      if [[ -n "$first_model" ]]; then
+        model_field="\"$(json_escape "$first_model")\""
+        disp_field="\"$(json_escape "$disp")\""
+      fi
+      printf '{"status":"%s","model":%s,"display_model":%s,"models":[%s],"host":"%s"}\n' \
+        "$STATUS_STATE" "$model_field" "$disp_field" "$json_models" "$(json_escape "$host")"
+      ;;
+  esac
+}
+
+cmd_models() {
+  local as_json=0
+  local running_only=0
+  local refresh=0
+
+  while (( $# > 0 )); do
+    case "$1" in
+      --json)
+        as_json=1
+        shift
+        ;;
+      --running)
+        running_only=1
+        shift
+        ;;
+      --refresh)
+        refresh=1
+        shift
+        ;;
+      -h|--help)
+        cat <<'EOF'
+Usage: wezterm-ollama models [options]
+
+Options:
+  --running    List only currently loaded/running models (/api/ps)
+  --json       Output JSON array
+  --refresh    Bypass cache and query Ollama immediately
+EOF
+        return 0
+        ;;
+      *)
+        die "unknown option for models: $1"
+        ;;
+    esac
+  done
+
+  local host
+  set_normalized_host "${OLLAMA_HOST:-}"
+  host="$NORMALIZED_HOST"
+
+  if (( running_only )); then
+    local ttl="${WEZTERM_OLLAMA_CACHE_TTL:-$DEFAULT_STATUS_TTL}"
+    validate_ttl "$ttl" "WEZTERM_OLLAMA_CACHE_TTL"
+    load_status "$host" "$ttl" "$refresh"
+    if [[ "$STATUS_STATE" != "running" ]]; then
+      if (( as_json )); then
+        printf '[]\n'
+      fi
+      return 1
+    fi
+    if (( as_json )); then
+      local out="" m
+      if (( ${#STATUS_MODELS[@]} > 0 )); then
+        for m in "${STATUS_MODELS[@]}"; do
+          [[ -n "$out" ]] && out="${out},"
+          out="${out}\"$(json_escape "$m")\""
+        done
+      fi
+      printf '[%s]\n' "$out"
+    else
+      if (( ${#STATUS_MODELS[@]} > 0 )); then
+        printf '%s\n' "${STATUS_MODELS[@]}"
+      fi
+    fi
+    return 0
+  fi
+
+  local ttl="${WEZTERM_OLLAMA_CACHE_TTL:-$DEFAULT_MODELS_TTL}"
+  validate_ttl "$ttl" "WEZTERM_OLLAMA_CACHE_TTL"
+
+  if ! load_models "$host" "$ttl" "$refresh"; then
+    if (( as_json )); then
+      printf '[]\n'
+    else
+      warn "unable to fetch models from $host"
+    fi
+    return 1
+  fi
+
+  if (( as_json )); then
+    local out="" row rest name params size
+    if (( ${#MODELS_ROWS[@]} > 0 )); then
+      for row in "${MODELS_ROWS[@]}"; do
+        name="${row%%$'\t'*}"
+        rest="${row#*$'\t'}"
+        params="${rest%%$'\t'*}"
+        size="${rest#*$'\t'}"
+        [[ -n "$out" ]] && out="${out},"
+        out="${out}{\"name\":\"$(json_escape "$name")\",\"params\":\"$(json_escape "$params")\",\"size\":${size:-0}}"
+      done
+    fi
+    printf '[%s]\n' "$out"
+  else
+    local row name
+    if (( ${#MODELS_ROWS[@]} > 0 )); then
+      for row in "${MODELS_ROWS[@]}"; do
+        name="${row%%$'\t'*}"
+        printf '%s\n' "$name"
+      done
+    fi
+  fi
+}
+
+cmd_pick() {
+  local target="auto"
+  local print_only=0
+  local refresh=0
+
+  while (( $# > 0 )); do
+    case "$1" in
+      --target|-t)
+        (( $# >= 2 )) || die "--target requires an argument"
+        target="$2"
+        shift 2
+        ;;
+      --target=*)
+        target="${1#--target=}"
+        shift
+        ;;
+      --print)
+        print_only=1
+        shift
+        ;;
+      --refresh)
+        refresh=1
+        shift
+        ;;
+      -h|--help)
+        cat <<'EOF'
+Usage: wezterm-ollama pick [options]
+
+Options:
+  --target, -t <tgt>   auto | ghostty-tab | ghostty-split-right | ghostty-split-down | wezterm-tab | inplace
+  --print              Print the selected model name instead of launching ollama
+  --refresh            Bypass cache and query Ollama immediately
+EOF
+        return 0
+        ;;
+      *)
+        die "unknown option for pick: $1"
+        ;;
+    esac
+  done
+
+  validate_target "$target"
+
+  local host ttl icon
+  set_normalized_host "${OLLAMA_HOST:-}"
+  host="$NORMALIZED_HOST"
+  ttl="${WEZTERM_OLLAMA_CACHE_TTL:-$DEFAULT_MODELS_TTL}"
+  validate_ttl "$ttl" "WEZTERM_OLLAMA_CACHE_TTL"
+  icon="${WEZTERM_OLLAMA_ICON:-$DEFAULT_ICON}"
+
+  if ! load_models "$host" "$ttl" "$refresh" || (( ${#MODELS_ROWS[@]} == 0 )); then
+    die "no models found (is Ollama running at $host?)"
+  fi
+
+  local items=() row rest name params size sz label details
+  for row in "${MODELS_ROWS[@]}"; do
+    name="${row%%$'\t'*}"
+    rest="${row#*$'\t'}"
+    params="${rest%%$'\t'*}"
+    size="${rest#*$'\t'}"
+    label="$name"
+    details=""
+    if [[ -n "$params" ]]; then
+      details="$params"
+    fi
+    sz="$(format_size "${size:-0}")"
+    if [[ -n "$sz" ]]; then
+      if [[ -n "$details" ]]; then
+        details="${details}, ${sz}"
+      else
+        details="$sz"
+      fi
+    fi
+    if [[ -n "$details" ]]; then
+      label="${name} (${details})"
+    fi
+    items[${#items[@]}]="${name}"$'\t'"${label}"
+  done
+
+  local selected
+  selected="$(pick_item "${icon} Select Ollama Model" "${items[@]}")" || exit $?
+  if [[ -z "$selected" ]]; then
+    return 0
+  fi
+
+  if (( print_only )); then
+    printf '%s\n' "$selected"
+    return 0
+  fi
+
+  launch_model "$selected" "$target" "$host"
+}
+
+cmd_chat() {
+  local target="auto"
+  local model=""
+
+  while (( $# > 0 )); do
+    case "$1" in
+      --target|-t)
+        (( $# >= 2 )) || die "--target requires an argument"
+        target="$2"
+        shift 2
+        ;;
+      --target=*)
+        target="${1#--target=}"
+        shift
+        ;;
+      -h|--help)
+        cat <<'EOF'
+Usage: wezterm-ollama chat [model] [options]
+
+Model selection order:
+  1. [model] positional argument
+  2. $OLLAMA_MODEL environment variable
+  3. Currently running model (/api/ps)
+  4. First available model (/api/tags)
+
+Options:
+  --target, -t <tgt>   auto | ghostty-tab | ghostty-split-right | ghostty-split-down | wezterm-tab | inplace
+EOF
+        return 0
+        ;;
+      --)
+        shift
+        if (( $# > 0 )) && [[ -z "$model" ]]; then
+          model="$1"
+          shift
+        fi
+        ;;
+      -*)
+        die "unknown option for chat: $1"
+        ;;
+      *)
+        if [[ -z "$model" ]]; then
+          model="$1"
+        else
+          die "unexpected argument for chat: $1"
+        fi
+        shift
+        ;;
+    esac
+  done
+
+  validate_target "$target"
+
+  local host
+  set_normalized_host "${OLLAMA_HOST:-}"
+  host="$NORMALIZED_HOST"
+
+  if [[ -z "$model" && -n "${OLLAMA_MODEL:-}" ]]; then
+    model="$OLLAMA_MODEL"
+  fi
+
+  if [[ -z "$model" ]]; then
+    local status_ttl="${WEZTERM_OLLAMA_CACHE_TTL:-$DEFAULT_STATUS_TTL}"
+    validate_ttl "$status_ttl" "WEZTERM_OLLAMA_CACHE_TTL"
+    load_status "$host" "$status_ttl" 0
+    if [[ "$STATUS_STATE" == "running" ]] && (( ${#STATUS_MODELS[@]} > 0 )); then
+      model="${STATUS_MODELS[0]}"
+    fi
+  fi
+
+  if [[ -z "$model" ]]; then
+    local models_ttl="${WEZTERM_OLLAMA_CACHE_TTL:-$DEFAULT_MODELS_TTL}"
+    validate_ttl "$models_ttl" "WEZTERM_OLLAMA_CACHE_TTL"
+    if load_models "$host" "$models_ttl" 0 && (( ${#MODELS_ROWS[@]} > 0 )); then
+      local first_row="${MODELS_ROWS[0]}"
+      model="${first_row%%$'\t'*}"
+    fi
+  fi
+
+  if [[ -z "$model" ]]; then
+    die "no model specified and no models available at $host"
+  fi
+
+  launch_model "$model" "$target" "$host"
+}
+
+cmd_sessions() {
+  local target="auto"
+  local print_only=0
+
+  while (( $# > 0 )); do
+    case "$1" in
+      --target|-t)
+        (( $# >= 2 )) || die "--target requires an argument"
+        target="$2"
+        shift 2
+        ;;
+      --target=*)
+        target="${1#--target=}"
+        shift
+        ;;
+      --print)
+        print_only=1
+        shift
+        ;;
+      -h|--help)
+        cat <<'EOF'
+Usage: wezterm-ollama sessions [options]
+
+Browse saved session JSON files in WEZTERM_OLLAMA_SESSIONS_DIR
+(default: ~/.ollama/sessions) and resume the session's model.
+
+Options:
+  --target, -t <tgt>   auto | ghostty-tab | ghostty-split-right | ghostty-split-down | wezterm-tab | inplace
+  --print              Print the resolved model name instead of launching ollama
+EOF
+        return 0
+        ;;
+      *)
+        die "unknown option for sessions: $1"
+        ;;
+    esac
+  done
+
+  validate_target "$target"
+
+  local host sessions_dir icon
+  set_normalized_host "${OLLAMA_HOST:-}"
+  host="$NORMALIZED_HOST"
+  set_sessions_dir
+  sessions_dir="$SESSIONS_DIR"
+  icon="${WEZTERM_OLLAMA_ICON:-$DEFAULT_ICON}"
+
+  if [[ ! -d "$sessions_dir" ]]; then
+    die "no saved sessions found in $sessions_dir"
+  fi
+
+  local names=() file base
+  while IFS= read -r file; do
+    [[ -z "$file" ]] && continue
+    base="${file##*/}"
+    base="${base%.json}"
+    if [[ -n "$base" ]]; then
+      names[${#names[@]}]="$base"
+    fi
+  done < <(find "$sessions_dir" -maxdepth 1 -name '*.json' -type f 2>/dev/null | LC_ALL=C sort -r)
+
+  if (( ${#names[@]} == 0 )); then
+    die "no saved sessions found in $sessions_dir"
+  fi
+
+  # Cap to 20 most recent sessions (matching plugin/init.lua)
+  local items=() i limit=${#names[@]}
+  if (( limit > 20 )); then
+    limit=20
+  fi
+  for (( i = 0; i < limit; i++ )); do
+    items[${#items[@]}]="${names[$i]}"$'\t'"${names[$i]}"
+  done
+
+  local selected
+  selected="$(pick_item "${icon} Resume Ollama Session" "${items[@]}")" || exit $?
+  if [[ -z "$selected" ]]; then
+    return 0
+  fi
+
+  local model="${selected%%_*}"
+  if [[ -z "$model" ]]; then
+    die "could not determine model from session name: $selected"
+  fi
+
+  if (( print_only )); then
+    printf '%s\n' "$model"
+    return 0
+  fi
+
+  launch_model "$model" "$target" "$host"
+}
+
+cmd_help() {
+  cat <<'EOF'
+wezterm-ollama — Ollama integration CLI for Ghostty, WezTerm, and shells
+
+Usage:
+  wezterm-ollama <command> [options]
+
+Commands:
+  status     Show Ollama server status and loaded model
+             [--format plain|ansi|starship|json] [--show-idle] [--show-offline] [--refresh]
+  models     List available or running Ollama models
+             [--running] [--json] [--refresh]
+  pick       Interactively pick a model (fzf or select) and launch ollama run
+             [--target auto|ghostty-tab|ghostty-split-right|ghostty-split-down|wezterm-tab|inplace] [--print]
+  chat       Launch quick chat with [model] -> $OLLAMA_MODEL -> running -> first available
+             [model] [--target ...]
+  sessions   Pick a saved session from WEZTERM_OLLAMA_SESSIONS_DIR and launch its model
+             [--target ...] [--print]
+  help       Show this help message
+  --version  Show version
+
+Environment variables:
+  OLLAMA_HOST                  Ollama API URL (default: http://127.0.0.1:11434)
+  OLLAMA_MODEL                 Default model for `chat`
+  WEZTERM_OLLAMA_CACHE_TTL     Cache TTL in seconds (defaults: 15s status, 30s models)
+  WEZTERM_OLLAMA_SESSIONS_DIR  Saved sessions directory (default: ~/.ollama/sessions)
+  WEZTERM_OLLAMA_PATH          Override path to ollama binary
+  WEZTERM_OLLAMA_ICON          Override status icon (default: 🦙)
+  XDG_CACHE_HOME               Base cache dir (default: ~/.cache)
+EOF
+}
+
+main() {
+  if (( $# == 0 )); then
+    cmd_help
+    return 0
+  fi
+
+  local cmd="$1"
+  shift
+
+  case "$cmd" in
+    status) cmd_status "$@" ;;
+    models) cmd_models "$@" ;;
+    pick) cmd_pick "$@" ;;
+    chat) cmd_chat "$@" ;;
+    sessions) cmd_sessions "$@" ;;
+    help|-h|--help) cmd_help ;;
+    -V|--version|version) printf 'wezterm-ollama %s\n' "$VERSION" ;;
+    *)
+      die "unknown command: $cmd (run 'wezterm-ollama help' for usage)"
+      ;;
+  esac
+}
+
+main "$@"

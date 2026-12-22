@@ -1,3 +1,5 @@
+local unpack = table.unpack or unpack
+
 local responses = {}
 local random_response = nil -- what json_parse returns for "random" (property test)
 local session_response = nil -- what json_parse returns for "sessions" (the helper's --list-sessions)
@@ -31,7 +33,7 @@ function wezterm.run_child_process(command)
   if response.raise then
     error(response.raise, 0)
   end
-  return table.unpack(response)
+  return unpack(response)
 end
 
 function wezterm.json_parse(value)

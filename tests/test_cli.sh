@@ -1,0 +1,465 @@
+#!/usr/bin/env bash
+# Unit & integration tests for bin/wezterm-ollama and shell integrations.
+# Runs cleanly under macOS Bash 3.2+ and Linux Bash.
+
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+CLI="$REPO_ROOT/bin/wezterm-ollama"
+
+TMPDIR_TEST="$(mktemp -d)"
+trap 'rm -rf "$TMPDIR_TEST"' EXIT
+
+MOCK_BIN="$TMPDIR_TEST/mock-bin"
+STATE_DIR="$TMPDIR_TEST/state"
+CACHE_HOME="$TMPDIR_TEST/cache"
+SESSIONS_DIR="$TMPDIR_TEST/sessions"
+mkdir -p "$MOCK_BIN" "$STATE_DIR" "$CACHE_HOME" "$SESSIONS_DIR"
+
+PASS=0
+FAIL=0
+
+assert_eq() {
+  local actual="$1"
+  local expected="$2"
+  local msg="$3"
+  if [[ "$actual" != "$expected" ]]; then
+    printf 'FAIL: %s\n  expected: [%s]\n  actual:   [%s]\n' "$msg" "$expected" "$actual" >&2
+    FAIL=$((FAIL + 1))
+    exit 1
+  fi
+  PASS=$((PASS + 1))
+}
+
+assert_contains() {
+  local haystack="$1"
+  local needle="$2"
+  local msg="$3"
+  if [[ "$haystack" != *"$needle"* ]]; then
+    printf 'FAIL: %s\n  expected substring: [%s]\n  actual:             [%s]\n' "$msg" "$needle" "$haystack" >&2
+    FAIL=$((FAIL + 1))
+    exit 1
+  fi
+  PASS=$((PASS + 1))
+}
+
+assert_exit() {
+  local actual="$1"
+  local expected="$2"
+  local msg="$3"
+  if [[ "$actual" -ne "$expected" ]]; then
+    printf 'FAIL: %s (expected exit %d, got %d)\n' "$msg" "$expected" "$actual" >&2
+    FAIL=$((FAIL + 1))
+    exit 1
+  fi
+  PASS=$((PASS + 1))
+}
+
+# Create mock executables
+cat > "$MOCK_BIN/curl" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$MOCK_STATE_DIR/curl.calls"
+url="${@: -1}"
+case "$url" in
+  */api/ps)
+    if [[ -f "$MOCK_STATE_DIR/ps.fail" ]]; then
+      echo "curl: (7) Failed to connect" >&2
+      exit 7
+    fi
+    cat "$MOCK_STATE_DIR/ps.json"
+    ;;
+  */api/tags)
+    if [[ -f "$MOCK_STATE_DIR/tags.fail" ]]; then
+      echo "curl: (7) Failed to connect" >&2
+      exit 7
+    fi
+    cat "$MOCK_STATE_DIR/tags.json"
+    ;;
+  *)
+    echo "unexpected url: $url" >&2
+    exit 22
+    ;;
+esac
+EOF
+
+cat > "$MOCK_BIN/osascript" <<'EOF'
+#!/usr/bin/env bash
+{
+  printf 'ARGS:'
+  for a in "$@"; do
+    printf ' [%s]' "$a"
+  done
+  printf '\nSCRIPT:\n'
+  cat
+  printf '\n---END---\n'
+} > "$MOCK_STATE_DIR/osascript.last"
+EOF
+
+cat > "$MOCK_BIN/fzf" <<'EOF'
+#!/usr/bin/env bash
+input="$(cat)"
+printf '%s\n' "$input" > "$MOCK_STATE_DIR/fzf.input"
+if [[ -f "$MOCK_STATE_DIR/fzf.cancel" ]]; then
+  exit 130
+fi
+pick_line="${MOCK_FZF_LINE:-1}"
+printf '%s\n' "$input" | sed -n "${pick_line}p"
+EOF
+
+cat > "$MOCK_BIN/ollama" <<'EOF'
+#!/usr/bin/env bash
+printf 'MODEL=%s HOST=%s ARGS=%s\n' "${OLLAMA_MODEL:-}" "${OLLAMA_HOST:-}" "$*" > "$MOCK_STATE_DIR/ollama.last"
+EOF
+
+cat > "$MOCK_BIN/wezterm" <<'EOF'
+#!/usr/bin/env bash
+printf 'ARGS=%s\n' "$*" > "$MOCK_STATE_DIR/wezterm.last"
+EOF
+
+cat > "$MOCK_BIN/ghostty" <<'EOF'
+#!/usr/bin/env bash
+printf 'MODEL=%s HOST=%s ARGS=%s\n' "${OLLAMA_MODEL:-}" "${OLLAMA_HOST:-}" "$*" > "$MOCK_STATE_DIR/ghostty.last"
+EOF
+
+chmod +x "$MOCK_BIN"/*
+
+# Helper to invoke CLI with clean test environment
+run_cli() {
+  MOCK_STATE_DIR="$STATE_DIR" \
+  XDG_CACHE_HOME="$CACHE_HOME" \
+  WEZTERM_OLLAMA_PATH="$MOCK_BIN/ollama" \
+  PATH="$MOCK_BIN:$PATH" \
+  "$CLI" "$@"
+}
+
+reset_state() {
+  rm -rf "${STATE_DIR:?}"/* "${CACHE_HOME:?}"/*
+}
+
+# ---------------------------------------------------------------------------
+# 1. Version, help, and host validation
+# ---------------------------------------------------------------------------
+out="$(run_cli --version)"
+assert_eq "$out" "wezterm-ollama 1.0.0" "--version output"
+
+out="$(run_cli help)"
+assert_contains "$out" "wezterm-ollama" "help mentions tool name"
+assert_contains "$out" "status" "help mentions status subcommand"
+
+set +e
+err="$(OLLAMA_HOST="file:///etc/passwd" run_cli status 2>&1)"
+rc=$?
+set -e
+assert_exit "$rc" 1 "file:// host rejected"
+assert_contains "$err" "http:// or https://" "file:// host error actionable"
+
+for bad_host in "http://" "https:///" "http://bad host:11434"; do
+  set +e
+  err="$(OLLAMA_HOST="$bad_host" run_cli status 2>&1)"
+  rc=$?
+  set -e
+  assert_exit "$rc" 1 "invalid host rejected: $bad_host"
+done
+
+set +e
+err="$(WEZTERM_OLLAMA_CACHE_TTL="abc" run_cli status 2>&1)"
+rc=$?
+set -e
+assert_exit "$rc" 1 "non-numeric TTL rejected"
+
+set +e
+err="$(run_cli unknown-cmd 2>&1)"
+rc=$?
+set -e
+assert_exit "$rc" 1 "unknown command exits 1"
+
+# ---------------------------------------------------------------------------
+# 2. Status formats (running, idle, stopped) & display_name registry port
+# ---------------------------------------------------------------------------
+reset_state
+cat > "$STATE_DIR/ps.json" <<'EOF'
+{"models":[{"name":"llama3.2:latest"},{"name":"gemma:2b"}]}
+EOF
+
+out="$(OLLAMA_HOST="http://127.0.0.1:11434/" run_cli status --format starship)"
+assert_eq "$out" "🦙 llama3.2" "starship running output"
+
+# Second call should hit cache without calling curl again
+curl_count="$(wc -l < "$STATE_DIR/curl.calls" | tr -d ' ')"
+assert_eq "$curl_count" "1" "first status call invoked curl once"
+
+out="$(OLLAMA_HOST="http://127.0.0.1:11434" run_cli status --format plain)"
+assert_eq "$out" "🦙 ● llama3.2" "plain running output from cache"
+curl_count="$(wc -l < "$STATE_DIR/curl.calls" | tr -d ' ')"
+assert_eq "$curl_count" "1" "normalized host reused cache without extra curl"
+
+out="$(OLLAMA_HOST="127.0.0.1:11434" run_cli status --format ansi)"
+assert_contains "$out" "llama3.2" "ansi output contains model"
+assert_contains "$out" $'\033[' "ansi output contains ANSI escape"
+curl_count="$(wc -l < "$STATE_DIR/curl.calls" | tr -d ' ')"
+assert_eq "$curl_count" "1" "bare host:port normalized to same cache key"
+
+out="$(run_cli status --format json)"
+assert_eq "$out" '{"status":"running","model":"llama3.2:latest","display_model":"llama3.2","models":["llama3.2:latest","gemma:2b"],"host":"http://127.0.0.1:11434"}' "json running output"
+
+# --refresh bypasses cache
+out="$(run_cli status --format starship --refresh)"
+assert_eq "$out" "🦙 llama3.2" "refresh still outputs running model"
+curl_count="$(wc -l < "$STATE_DIR/curl.calls" | tr -d ' ')"
+assert_eq "$curl_count" "2" "--refresh bypassed cache"
+
+# Host isolation: different host misses cache
+cat > "$STATE_DIR/ps.json" <<'EOF'
+{"models":[{"name":"localhost:5000/library/llama3:latest"}]}
+EOF
+out="$(OLLAMA_HOST="http://127.0.0.2:11434" run_cli status --format starship)"
+assert_eq "$out" "🦙 localhost:5000/library/llama3" "registry port preserved when stripping tag"
+
+cat > "$STATE_DIR/ps.json" <<'EOF'
+{"models":[{"name":"localhost:5000/library/llama3"}]}
+EOF
+out="$(OLLAMA_HOST="http://127.0.0.2:11434" WEZTERM_OLLAMA_CACHE_TTL=0 run_cli status --format starship)"
+assert_eq "$out" "🦙 localhost:5000/library/llama3" "registry port preserved without tag"
+
+cat > "$STATE_DIR/ps.json" <<'EOF'
+{"models":[{"name":"hf.co/user/repo-GGUF:Q4_K_M"}]}
+EOF
+out="$(OLLAMA_HOST="http://127.0.0.2:11434" WEZTERM_OLLAMA_CACHE_TTL=0 run_cli status --format starship)"
+assert_eq "$out" "🦙 hf.co/user/repo-GGUF" "hf.co repo tag stripped cleanly"
+
+# Idle server
+cat > "$STATE_DIR/ps.json" <<'EOF'
+{"models":[]}
+EOF
+out="$(WEZTERM_OLLAMA_CACHE_TTL=0 run_cli status --format starship)"
+assert_eq "$out" "" "starship prints nothing when idle"
+
+out="$(WEZTERM_OLLAMA_CACHE_TTL=0 run_cli status --format starship --show-idle)"
+assert_eq "$out" "🦙 idle" "starship --show-idle prints idle"
+
+out="$(WEZTERM_OLLAMA_CACHE_TTL=0 run_cli status --format plain)"
+assert_eq "$out" "🦙 ● idle" "plain idle output"
+
+out="$(WEZTERM_OLLAMA_CACHE_TTL=0 run_cli status --format json)"
+assert_eq "$out" '{"status":"running","model":null,"display_model":null,"models":[],"host":"http://127.0.0.1:11434"}' "json idle output"
+
+# Stopped server
+touch "$STATE_DIR/ps.fail"
+out="$(WEZTERM_OLLAMA_CACHE_TTL=0 run_cli status --format starship)"
+assert_eq "$out" "" "starship prints nothing when stopped"
+
+out="$(WEZTERM_OLLAMA_CACHE_TTL=0 run_cli status --format starship --show-offline)"
+assert_eq "$out" "🦙 off" "starship --show-offline prints off"
+
+out="$(WEZTERM_OLLAMA_CACHE_TTL=0 run_cli status --format plain)"
+assert_eq "$out" "🦙 ○ off" "plain stopped output"
+
+out="$(WEZTERM_OLLAMA_CACHE_TTL=0 run_cli status --format json)"
+assert_eq "$out" '{"status":"stopped","model":null,"display_model":null,"models":[],"host":"http://127.0.0.1:11434"}' "json stopped output"
+rm -f "$STATE_DIR/ps.fail"
+
+# ---------------------------------------------------------------------------
+# 3. JSON parser backends (jq, python3, pure POSIX awk) + malformed JSON
+# ---------------------------------------------------------------------------
+reset_state
+cat > "$STATE_DIR/tags.json" <<'EOF'
+{
+  "models": [
+    {"name": "llama3.2:latest", "size": 2147483648, "details": {"parameter_size": "3B"}},
+    {"model": "gemma:2b", "size": 1073741824, "details": {}},
+    {"name": "llama3.2:latest", "size": 2147483648, "details": {"parameter_size": "3B"}}
+  ]
+}
+EOF
+cat > "$STATE_DIR/ps.json" <<'EOF'
+{"models":[{"name":"llama3.2:latest"},{"model":"gemma:2b"},{"name":"llama3.2:latest"}]}
+EOF
+
+for backend in jq python3 awk; do
+  if [[ "$backend" != "awk" ]] && ! command -v "$backend" >/dev/null 2>&1; then
+    continue
+  fi
+  out="$(WEZTERM_OLLAMA_JSON_PARSER="$backend" WEZTERM_OLLAMA_CACHE_TTL=0 run_cli models)"
+  assert_eq "$out" $'llama3.2:latest\ngemma:2b' "models parsed & deduped via $backend"
+
+  out="$(WEZTERM_OLLAMA_JSON_PARSER="$backend" WEZTERM_OLLAMA_CACHE_TTL=0 run_cli models --json)"
+  assert_eq "$out" '[{"name":"llama3.2:latest","params":"3B","size":2147483648},{"name":"gemma:2b","params":"","size":1073741824}]' "models --json via $backend"
+
+  out="$(WEZTERM_OLLAMA_JSON_PARSER="$backend" WEZTERM_OLLAMA_CACHE_TTL=0 run_cli models --running)"
+  assert_eq "$out" $'llama3.2:latest\ngemma:2b' "models --running via $backend"
+done
+
+# Malformed & wrong-shape JSON treated as unavailable
+for bad_json in '{"message":"wrong shape"}' 'not-json' ''; do
+  printf '%s' "$bad_json" > "$STATE_DIR/ps.json"
+  for backend in jq python3 awk; do
+    if [[ "$backend" != "awk" ]] && ! command -v "$backend" >/dev/null 2>&1; then
+      continue
+    fi
+    out="$(WEZTERM_OLLAMA_JSON_PARSER="$backend" WEZTERM_OLLAMA_CACHE_TTL=0 run_cli status --format plain)"
+    assert_eq "$out" "🦙 ○ off" "bad JSON ($backend) treated as stopped"
+  done
+done
+
+# ---------------------------------------------------------------------------
+# 4. pick (--print, fzf, select fallback, cancel)
+# ---------------------------------------------------------------------------
+reset_state
+cat > "$STATE_DIR/tags.json" <<'EOF'
+{"models":[
+  {"name":"llama3.2:latest","size":2147483648,"details":{"parameter_size":"3B"}},
+  {"name":"qwen2.5:7b","size":5368709120,"details":{"parameter_size":"7B"}}
+]}
+EOF
+
+out="$(MOCK_FZF_LINE=2 run_cli pick --print)"
+assert_eq "$out" "qwen2.5:7b" "pick --print selects second model via fzf"
+fzf_in="$(cat "$STATE_DIR/fzf.input")"
+assert_contains "$fzf_in" $'llama3.2:latest\tllama3.2:latest (3B, 2.0GB)' "fzf label includes params & size"
+assert_contains "$fzf_in" $'qwen2.5:7b\tqwen2.5:7b (7B, 5.0GB)' "fzf label includes second model details"
+
+# fzf cancel exits 0 with empty output
+touch "$STATE_DIR/fzf.cancel"
+out="$(run_cli pick --print)"
+assert_eq "$out" "" "pick cancel exits cleanly with empty output"
+rm -f "$STATE_DIR/fzf.cancel"
+
+# select fallback without fzf
+out="$(printf '2\n' | WEZTERM_OLLAMA_NO_FZF=1 run_cli pick --print 2>/dev/null)"
+assert_eq "$out" "qwen2.5:7b" "pick --print works with select fallback"
+
+# ---------------------------------------------------------------------------
+# 5. Launch targets: Ghostty 1.4.0 AppleScript, splits, Linux Ghostty, WezTerm, inplace
+# ---------------------------------------------------------------------------
+reset_state
+cat > "$STATE_DIR/tags.json" <<'EOF'
+{"models":[{"name":"llama3.2:latest","size":2147483648,"details":{"parameter_size":"3B"}}]}
+EOF
+
+# Ghostty macOS auto -> ghostty-tab via AppleScript
+TERM_PROGRAM="ghostty" WEZTERM_OLLAMA_OS="Darwin" run_cli pick
+osa="$(cat "$STATE_DIR/osascript.last")"
+assert_contains "$osa" "new tab in front window with configuration cfg" "macOS Ghostty auto opens new tab"
+assert_contains "$osa" "set cfg to new surface configuration" "uses Ghostty surface configuration"
+assert_contains "$osa" "OLLAMA_MODEL=llama3.2:latest" "passes OLLAMA_MODEL env var"
+assert_contains "$osa" "OLLAMA_HOST=http://127.0.0.1:11434" "passes OLLAMA_HOST env var"
+assert_contains "$osa" "'$MOCK_BIN/ollama' 'run' 'llama3.2:latest'" "shell-quotes ollama run command"
+
+# Shell-quoting & AppleScript safety with tricky characters (quotes, $, spaces)
+# shellcheck disable=SC2016
+tricky_model='odd "model" '\''name'\'' $(whoami)'
+TERM_PROGRAM="ghostty" WEZTERM_OLLAMA_OS="Darwin" run_cli chat "$tricky_model"
+osa="$(cat "$STATE_DIR/osascript.last")"
+assert_contains "$osa" "on run argv" "uses argv passing for AppleScript injection safety"
+assert_contains "$osa" "OLLAMA_MODEL=$tricky_model" "passes tricky model in env argv safely"
+assert_contains "$osa" "'\''name'\''" "properly escapes single quotes in shell command"
+# Verify the quoted command string executes safely under /bin/sh -c without command substitution
+cmd_arg="$(sed -n '1s/^ARGS: \[-\] \[\(.*\)\] \[.*\] \[OLLAMA_MODEL=.*$/\1/p' "$STATE_DIR/osascript.last")"
+MOCK_STATE_DIR="$STATE_DIR" /bin/sh -c "$cmd_arg"
+assert_eq "$(cat "$STATE_DIR/ollama.last")" "MODEL= HOST= ARGS=run $tricky_model" "quoted Ghostty command executes safely under /bin/sh -c"
+
+# Ghostty macOS split-right & split-down
+WEZTERM_OLLAMA_OS="Darwin" run_cli chat "llama3.2:latest" --target ghostty-split-right
+osa="$(cat "$STATE_DIR/osascript.last")"
+assert_contains "$osa" "split term direction right with configuration cfg" "ghostty-split-right AppleScript"
+
+WEZTERM_OLLAMA_OS="Darwin" run_cli chat "llama3.2:latest" --target ghostty-split-down
+osa="$(cat "$STATE_DIR/osascript.last")"
+assert_contains "$osa" "split term direction down with configuration cfg" "ghostty-split-down AppleScript"
+
+# Ghostty Linux auto -> ghostty +new-tab
+TERM_PROGRAM="ghostty" WEZTERM_OLLAMA_OS="Linux" run_cli chat "llama3.2:latest"
+gh="$(cat "$STATE_DIR/ghostty.last")"
+assert_contains "$gh" "ARGS=+new-tab -e $MOCK_BIN/ollama run llama3.2:latest" "Linux Ghostty uses +new-tab -e"
+assert_contains "$gh" "MODEL=llama3.2:latest" "Linux Ghostty exports OLLAMA_MODEL"
+
+# WezTerm auto -> wezterm cli spawn
+TERM_PROGRAM="WezTerm" GHOSTTY_RESOURCES_DIR="" run_cli chat "llama3.2:latest"
+wt="$(cat "$STATE_DIR/wezterm.last")"
+assert_contains "$wt" "cli spawn --cwd" "WezTerm auto uses wezterm cli spawn"
+assert_contains "$wt" "OLLAMA_MODEL=llama3.2:latest" "WezTerm passes OLLAMA_MODEL"
+
+# inplace target
+run_cli chat "llama3.2:latest" --target inplace
+ol="$(cat "$STATE_DIR/ollama.last")"
+assert_contains "$ol" "MODEL=llama3.2:latest" "inplace sets OLLAMA_MODEL"
+assert_contains "$ol" "ARGS=run llama3.2:latest" "inplace runs ollama run"
+
+# ---------------------------------------------------------------------------
+# 6. chat model priority: arg -> OLLAMA_MODEL -> running -> first available
+# ---------------------------------------------------------------------------
+reset_state
+cat > "$STATE_DIR/ps.json" <<'EOF'
+{"models":[{"name":"running-model:latest"}]}
+EOF
+cat > "$STATE_DIR/tags.json" <<'EOF'
+{"models":[{"name":"first-tag:latest"}]}
+EOF
+
+OLLAMA_MODEL="env-model:1b" run_cli chat "arg-model:2b" --target inplace
+assert_contains "$(cat "$STATE_DIR/ollama.last")" "ARGS=run arg-model:2b" "chat prefers positional arg"
+
+OLLAMA_MODEL="env-model:1b" run_cli chat --target inplace
+assert_contains "$(cat "$STATE_DIR/ollama.last")" "ARGS=run env-model:1b" "chat falls back to OLLAMA_MODEL"
+
+OLLAMA_MODEL="" run_cli chat --target inplace
+assert_contains "$(cat "$STATE_DIR/ollama.last")" "ARGS=run running-model:latest" "chat falls back to running model"
+
+cat > "$STATE_DIR/ps.json" <<'EOF'
+{"models":[]}
+EOF
+OLLAMA_MODEL="" WEZTERM_OLLAMA_CACHE_TTL=0 run_cli chat --target inplace
+assert_contains "$(cat "$STATE_DIR/ollama.last")" "ARGS=run first-tag:latest" "chat falls back to first available tag"
+
+# ---------------------------------------------------------------------------
+# 7. sessions subcommand
+# ---------------------------------------------------------------------------
+reset_state
+rm -rf "${SESSIONS_DIR:?}"/*
+touch "$SESSIONS_DIR/llama3.2_2026-01-01.json"
+touch "$SESSIONS_DIR/qwen2.5_2026-01-05.json"
+
+out="$(WEZTERM_OLLAMA_SESSIONS_DIR="$SESSIONS_DIR" MOCK_FZF_LINE=1 run_cli sessions --print)"
+assert_eq "$out" "qwen2.5" "sessions picks reverse-sorted session and extracts model prefix"
+
+# Launching session inplace
+WEZTERM_OLLAMA_SESSIONS_DIR="$SESSIONS_DIR" MOCK_FZF_LINE=2 run_cli sessions --target inplace
+assert_contains "$(cat "$STATE_DIR/ollama.last")" "ARGS=run llama3.2" "sessions launches resolved model"
+
+# Tilde expansion in WEZTERM_OLLAMA_SESSIONS_DIR
+mkdir -p "$TMPDIR_TEST/fakehome/.ollama/sessions"
+touch "$TMPDIR_TEST/fakehome/.ollama/sessions/mistral_2026-02-01.json"
+# shellcheck disable=SC2088
+out="$(HOME="$TMPDIR_TEST/fakehome" WEZTERM_OLLAMA_SESSIONS_DIR="~/.ollama/sessions" MOCK_FZF_LINE=1 run_cli sessions --print)"
+assert_eq "$out" "mistral" "sessions expands ~ in WEZTERM_OLLAMA_SESSIONS_DIR"
+
+# Missing sessions dir errors cleanly
+set +e
+err="$(WEZTERM_OLLAMA_SESSIONS_DIR="$TMPDIR_TEST/does-not-exist" run_cli sessions 2>&1)"
+rc=$?
+set -e
+assert_exit "$rc" 1 "missing sessions dir exits 1"
+assert_contains "$err" "no saved sessions found" "missing sessions dir error message"
+
+# Leading dash in sessions dir rejected
+set +e
+err="$(WEZTERM_OLLAMA_SESSIONS_DIR="-bad" run_cli sessions 2>&1)"
+rc=$?
+set -e
+assert_exit "$rc" 1 "leading dash sessions dir rejected"
+
+# ---------------------------------------------------------------------------
+# 8. Shell integration smoke tests (POSIX sh, bash, zsh)
+# ---------------------------------------------------------------------------
+sh -c ". '$REPO_ROOT/shell/wezterm-ollama.sh' && type ollama_pick >/dev/null && type ollama_status >/dev/null"
+PASS=$((PASS + 1))
+
+bash -c "source '$REPO_ROOT/shell/wezterm-ollama.sh' && declare -F ollama_chat >/dev/null && alias ollama-pick >/dev/null"
+PASS=$((PASS + 1))
+
+if command -v zsh >/dev/null 2>&1; then
+  zsh -fc "source '$REPO_ROOT/shell/wezterm-ollama.zsh' && (( \$+functions[ollama-pick] )) && (( \$+functions[ollama-chat] )) && (( \$+functions[ollama-status] )) && (( \$+functions[ollama-models] )) && (( \$+functions[ollama-sessions] ))"
+  PASS=$((PASS + 1))
+fi
+
+printf 'all CLI tests passed (%d assertions)\n' "$PASS"
