@@ -50,6 +50,7 @@ SESSION_VERSION = 1
 SESSION_ID = re.compile(r"\A[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}\Z")
 SESSION_TMP = re.compile(r"\A\.[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}\.json\.[0-9a-f]{8}\.tmp\Z")
 MAX_SESSION_BYTES = 2 * 1024 * 1024  # one saved chat; far more text than a local model's context
+MAX_SESSION_DEPTH = 32  # a session is { "messages": [ { ... } ] } (depth 3)
 DEFAULT_MAX_SESSIONS = 50  # the newest are kept, so at most about 100 MiB
 MAX_SESSIONS_LIMIT = 1000
 MAX_DIR_ENTRIES = 10000  # directory entries looked at when listing
@@ -324,6 +325,27 @@ def read_session_file(path):
         os.close(fd)
 
 
+_JSON_STRING = re.compile(r'"(?:\\.|[^"\\])*"')
+_JSON_BRACKET = re.compile(r"[{}\[\]]")
+
+
+def _check_json_depth(text):
+    """Rejects JSON nested deeper than MAX_SESSION_DEPTH before json.loads.
+
+    Python 3.15's iterative JSON decoder parses arbitrarily deep containers
+    without raising RecursionError, and earlier versions still allow up to
+    sys.getrecursionlimit() levels before failing.
+    """
+    depth = 0
+    for match in _JSON_BRACKET.finditer(_JSON_STRING.sub("", text)):
+        if match.group(0) in "{[":
+            depth += 1
+            if depth > MAX_SESSION_DEPTH:
+                raise SessionError("it is not valid JSON")
+        elif depth > 0:
+            depth -= 1
+
+
 def decode_session(data):
     """Checks the shape of a session file.
 
@@ -331,8 +353,10 @@ def decode_session(data):
     that are a user or assistant turn with text, their content NOT yet
     sanitized; `skipped` counts the entries that were anything else.
     """
+    text = data.decode("utf-8", "replace")
+    _check_json_depth(text)
     try:
-        document = json.loads(data.decode("utf-8", "replace"), parse_int=_small_int,
+        document = json.loads(text, parse_int=_small_int,
                               parse_float=lambda digits: 0.0)
     except (ValueError, RecursionError, MemoryError):
         raise SessionError("it is not valid JSON")
