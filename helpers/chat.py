@@ -50,6 +50,7 @@ SESSION_VERSION = 1
 SESSION_ID = re.compile(r"\A[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}\Z")
 SESSION_TMP = re.compile(r"\A\.[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}\.json\.[0-9a-f]{8}\.tmp\Z")
 MAX_SESSION_BYTES = 2 * 1024 * 1024  # one saved chat; far more text than a local model's context
+MAX_JSON_DEPTH = 32  # a session file has depth 3 (root -> messages -> entry)
 DEFAULT_MAX_SESSIONS = 50  # the newest are kept, so at most about 100 MiB
 MAX_SESSIONS_LIMIT = 1000
 MAX_DIR_ENTRIES = 10000  # directory entries looked at when listing
@@ -324,6 +325,25 @@ def read_session_file(path):
         os.close(fd)
 
 
+# Matches JSON strings (to skip brackets inside them) and structural brackets.
+_JSON_STRUCT = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"|[\[\]{}]', re.DOTALL)
+
+
+def _exceeds_json_depth(text, limit=MAX_JSON_DEPTH):
+    depth = 0
+    for match in _JSON_STRUCT.finditer(text):
+        token = match.group(0)
+        if token == "[" or token == "{":
+            depth += 1
+            if depth > limit:
+                return True
+        elif token == "]" or token == "}":
+            depth -= 1
+            if depth < 0:
+                return False
+    return False
+
+
 def decode_session(data):
     """Checks the shape of a session file.
 
@@ -331,8 +351,11 @@ def decode_session(data):
     that are a user or assistant turn with text, their content NOT yet
     sanitized; `skipped` counts the entries that were anything else.
     """
+    text = data.decode("utf-8", "replace")
+    if _exceeds_json_depth(text):
+        raise SessionError("it is not valid JSON")
     try:
-        document = json.loads(data.decode("utf-8", "replace"), parse_int=_small_int,
+        document = json.loads(text, parse_int=_small_int,
                               parse_float=lambda digits: 0.0)
     except (ValueError, RecursionError, MemoryError):
         raise SessionError("it is not valid JSON")

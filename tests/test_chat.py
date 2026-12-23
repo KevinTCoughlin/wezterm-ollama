@@ -536,8 +536,15 @@ class HostileSessionFileTest(SessionDirTest):
         for depth in (2000, 200000):
             self.assertRejected(b"[" * depth, "not valid JSON")
             self.assertRejected(b'{"a":' * depth, "not valid JSON")
-        nested = b'{"format":"wezterm-ollama-session","version":1,"model":"m","messages":' + b"[" * 100000 + b"]" * 100000 + b"}"
-        self.assertRejected(nested)
+        for depth in (33, 100000):
+            nested = (b'{"format":"wezterm-ollama-session","version":1,"model":"m","messages":'
+                      + b"[" * depth + b"]" * depth + b"}")
+            self.assertRejected(nested, "not valid JSON")
+        # Brackets inside JSON strings do not count toward nesting depth.
+        session_id = make_id(9)
+        brackets = "[" * 64 + "]" * 64
+        self.put(session_id, session_document(messages=[{"role": "user", "content": brackets}]))
+        self.assertEqual(self.store.load(session_id).unanswered, brackets)
 
     def test_huge_numbers_cost_nothing(self):
         digits = b"9" * (chat.MAX_SESSION_BYTES - 200)
