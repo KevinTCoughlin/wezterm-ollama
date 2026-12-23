@@ -351,7 +351,7 @@ done
 # Leading-dash and control-char model names rejected before launching ollama
 for bad_model in "--insecure" "-h" $'bad\033[31mmodel' $'bad\tmodel'; do
   set +e
-  err="$(run_cli chat -- "$bad_model" --target inplace 2>&1)"
+  err="$(run_cli chat --target inplace -- "$bad_model" 2>&1)"
   rc=$?
   set -e
   assert_exit "$rc" 1 "unsafe/flag chat model rejected"
@@ -504,6 +504,52 @@ err="$(WEZTERM_OLLAMA_SESSIONS_DIR="-bad" run_cli sessions 2>&1)"
 rc=$?
 set -e
 assert_exit "$rc" 1 "leading dash sessions dir rejected"
+
+# Real helpers/chat.py session files (<timestamp>-<hex>.json) read model from JSON
+reset_state
+rm -rf "${SESSIONS_DIR:?}"/*
+cat > "$SESSIONS_DIR/20261121T150000Z-a1b2c3d4.json" <<'EOF'
+{"format":"wezterm-ollama-session","version":1,"model":"llama3.2:latest","messages":[{"role":"user","content":"hi"}]}
+EOF
+for backend in jq python3 awk; do
+  if [[ "$backend" != "awk" ]] && ! command -v "$backend" >/dev/null 2>&1; then
+    continue
+  fi
+  out="$(WEZTERM_OLLAMA_JSON_PARSER="$backend" WEZTERM_OLLAMA_SESSIONS_DIR="$SESSIONS_DIR" MOCK_FZF_LINE=1 run_cli sessions --print)"
+  assert_eq "$out" "llama3.2:latest" "sessions reads model from JSON session file via $backend"
+done
+
+# Legacy empty session file with underscores in model name preserves model prefix
+rm -rf "${SESSIONS_DIR:?}"/*
+touch "$SESSIONS_DIR/qwen_2.5_2026-01-05.json"
+out="$(WEZTERM_OLLAMA_SESSIONS_DIR="$SESSIONS_DIR" MOCK_FZF_LINE=1 run_cli sessions --print)"
+assert_eq "$out" "qwen_2.5" "legacy session fallback strips only trailing date suffix"
+
+# Leading-zero select inputs do not trigger bash octal errors
+reset_state
+cat > "$STATE_DIR/tags.json" <<'EOF'
+{"models":[
+  {"name":"llama3.2:latest","size":2147483648,"details":{"parameter_size":"3B"}},
+  {"name":"qwen2.5:7b","size":5368709120,"details":{"parameter_size":"7B"}}
+]}
+EOF
+out="$(printf '02\n' | WEZTERM_OLLAMA_NO_FZF=1 run_cli pick --print 2>/dev/null)"
+assert_eq "$out" "qwen2.5:7b" "select fallback accepts leading-zero selection 02"
+
+set +e
+err="$(printf '08\n' | WEZTERM_OLLAMA_NO_FZF=1 run_cli pick --print 2>&1)"
+rc=$?
+set -e
+assert_exit "$rc" 1 "select fallback rejects out-of-range 08 cleanly"
+assert_contains "$err" "selection out of range" "select fallback 08 reports out-of-range instead of octal error"
+
+# chat stops parsing options after -- and rejects extra positional args
+set +e
+err="$(run_cli chat llama3.2 -- --target inplace 2>&1)"
+rc=$?
+set -e
+assert_exit "$rc" 1 "chat stops parsing options after --"
+assert_contains "$err" "unexpected argument" "chat reports unexpected positional arg after --"
 
 # ---------------------------------------------------------------------------
 # 8. Shell integration smoke tests (POSIX sh, bash, zsh)
