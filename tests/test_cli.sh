@@ -192,6 +192,9 @@ out="$(OLLAMA_HOST="http://127.0.0.1:11434" run_cli status --format plain)"
 assert_eq "$out" "🦙 ● llama3.2" "plain running output from cache"
 curl_count="$(wc -l < "$STATE_DIR/curl.calls" | tr -d ' ')"
 assert_eq "$curl_count" "1" "normalized host reused cache without extra curl"
+out="$(WEZTERM_OLLAMA_CACHE_TTL=08 OLLAMA_HOST="127.0.0.1:11434" run_cli status --format plain 2>&1)"
+assert_eq "$out" "🦙 ● llama3.2" "zero-padded TTL uses decimal seconds"
+
 
 out="$(OLLAMA_HOST="127.0.0.1:11434" run_cli status --format ansi)"
 assert_contains "$out" "llama3.2" "ansi output contains model"
