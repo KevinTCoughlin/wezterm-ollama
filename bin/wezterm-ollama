@@ -217,6 +217,23 @@ fetch_endpoint() {
     -- "${host}${path}" 2>/dev/null
 }
 
+is_unsafe_text() {
+  local s="$1"
+  LC_ALL=C awk -v s="$s" 'BEGIN {
+    if (s ~ /[\001-\037\177]/ || s ~ /\302[\200-\237]/ || s ~ /\342\200[\252-\256]/ || s ~ /\342\201[\246-\251]/) {
+      exit 0
+    }
+    exit 1
+  }'
+}
+
+validate_model_name() {
+  local model="$1"
+  if [[ -z "$model" || "$model" == -* ]] || is_unsafe_text "$model"; then
+    die "invalid model name"
+  fi
+}
+
 # Parse /api/ps JSON -> one running model name per line (deduplicated).
 # Exits non-zero if input is invalid JSON or missing a "models" array.
 parse_ps_json() {
@@ -224,13 +241,21 @@ parse_ps_json() {
 
   if [[ "$parser" == "jq" || ( "$parser" == "auto" && -n "$(command -v jq 2>/dev/null || true)" ) ]]; then
     jq -rs '
+      def safe_text:
+        type == "string" and (
+          explode | all(
+            (. >= 32) and (. < 127 or . > 159)
+            and (. < 8234 or . > 8238)
+            and (. < 8294 or . > 8297)
+          )
+        );
       if length != 1 or (.[0] | type) != "object" or (.[0].models | type) != "array" then
         error("missing models array")
       else .[0] end
       | reduce .models[] as $m ([];
           if ($m | type) == "object" then
-            ($m.name // $m.model) as $n
-            | if ($n | type) == "string" and ($n | length) > 0 and (index($n) | not) then
+            (if ($m.name | type) == "string" and ($m.name | length) > 0 then $m.name else $m.model end) as $n
+            | if ($n | safe_text) and ($n | length) > 0 and ($n | startswith("-") | not) and (index($n) | not) then
                 . + [$n]
               else . end
           else . end
@@ -242,7 +267,8 @@ parse_ps_json() {
 
   if [[ "$parser" == "python3" || ( "$parser" == "auto" && -n "$(command -v python3 2>/dev/null || true)" ) ]]; then
     python3 -c '
-import json, sys
+import json, re, sys
+UNSAFE = re.compile(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
 try:
     data = json.load(sys.stdin)
 except Exception:
@@ -253,7 +279,8 @@ seen = set()
 for m in data["models"]:
     if isinstance(m, dict):
         name = m.get("name") or m.get("model")
-        if isinstance(name, str) and name and name not in seen:
+        if (isinstance(name, str) and name and not name.startswith("-")
+                and UNSAFE.search(name) is None and name not in seen):
             seen.add(name)
             print(name)
 ' 2>/dev/null
@@ -261,7 +288,7 @@ for m in data["models"]:
   fi
 
   # Pure POSIX awk fallback
-  awk '
+  LC_ALL=C awk '
   { src = src $0 "\n" }
   END {
     len = length(src)
@@ -294,7 +321,7 @@ for m in data["models"]:
           obj = substr(src, obj_start, i - obj_start + 1)
           name = extract_str(obj, "name")
           if (name == "") name = extract_str(obj, "model")
-          if (name != "" && !(name in seen)) {
+          if (name != "" && name != "\001" && substr(name, 1, 1) != "-" && !(name in seen)) {
             seen[name] = 1
             print name
           }
@@ -306,17 +333,38 @@ for m in data["models"]:
     }
     exit 1
   }
-  function extract_str(s, key,    pat, rest, out, j, ch, e) {
+  function is_unsafe(s) {
+    return (s ~ /[\001-\037\177]/ || s ~ /\302[\200-\237]/ || s ~ /\342\200[\252-\256]/ || s ~ /\342\201[\246-\251]/)
+  }
+  function extract_str(s, key,    pat, rest, out, j, ch, e, hex, bad) {
     pat = "\"" key "\"[[:space:]]*:[[:space:]]*\""
     if (match(s, pat) == 0) return ""
     rest = substr(s, RSTART + RLENGTH)
     out = ""
     e = 0
+    bad = 0
     for (j = 1; j <= length(rest); j++) {
       ch = substr(rest, j, 1)
-      if (e) { out = out ch; e = 0 }
+      if (e) {
+        if (ch == "b" || ch == "f" || ch == "n" || ch == "r" || ch == "t") { bad = 1 }
+        else if (ch == "u") {
+          hex = tolower(substr(rest, j + 1, 4))
+          if (hex !~ /^[0-9a-f][0-9a-f][0-9a-f][0-9a-f]$/ || hex ~ /^00[01]/ || hex == "007f" || hex ~ /^00[89]/ || hex ~ /^202[a-e]/ || hex ~ /^206[6-9]/) {
+            bad = 1
+          } else {
+            out = out "\\u" hex
+          }
+          j += 4
+        } else {
+          out = out ch
+        }
+        e = 0
+      }
       else if (ch == "\\") { e = 1 }
-      else if (ch == "\"") { return out }
+      else if (ch == "\"") {
+        if (bad || is_unsafe(out)) return "\001"
+        return out
+      }
       else { out = out ch }
     }
     return ""
@@ -331,18 +379,26 @@ parse_tags_json() {
 
   if [[ "$parser" == "jq" || ( "$parser" == "auto" && -n "$(command -v jq 2>/dev/null || true)" ) ]]; then
     jq -rs '
+      def safe_text:
+        type == "string" and (
+          explode | all(
+            (. >= 32) and (. < 127 or . > 159)
+            and (. < 8234 or . > 8238)
+            and (. < 8294 or . > 8297)
+          )
+        );
       if length != 1 or (.[0] | type) != "object" or (.[0].models | type) != "array" then
         error("missing models array")
       else .[0] end
       | .models
       | map(select(type == "object"))
       | reduce .[] as $m ([];
-          ($m.name // $m.model) as $n
-          | if ($n | type) == "string" and ($n | length) > 0 and (any(.[]; .name == $n) | not) then
+          (if ($m.name | type) == "string" and ($m.name | length) > 0 then $m.name else $m.model end) as $n
+          | if ($n | safe_text) and ($n | length) > 0 and ($n | startswith("-") | not) and (any(.[]; .name == $n) | not) then
               . + [{
                 name: $n,
-                params: (if ($m.details | type) == "object" and ($m.details.parameter_size | type) == "string" then $m.details.parameter_size else "" end),
-                size: (if ($m.size | type) == "number" then ($m.size | floor) else 0 end)
+                params: (if ($m.details | type) == "object" and ($m.details.parameter_size | safe_text) then $m.details.parameter_size else "" end),
+                size: (if ($m.size | type) == "number" and $m.size >= 0 then ($m.size | floor) else 0 end)
               }]
             else . end
         )
@@ -354,7 +410,8 @@ parse_tags_json() {
 
   if [[ "$parser" == "python3" || ( "$parser" == "auto" && -n "$(command -v python3 2>/dev/null || true)" ) ]]; then
     python3 -c '
-import json, sys
+import json, re, sys
+UNSAFE = re.compile(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
 try:
     data = json.load(sys.stdin)
 except Exception:
@@ -366,19 +423,21 @@ for m in data["models"]:
     if not isinstance(m, dict):
         continue
     name = m.get("name") or m.get("model")
-    if not isinstance(name, str) or not name or name in seen:
+    if not isinstance(name, str) or not name or name.startswith("-") or UNSAFE.search(name) is not None or name in seen:
         continue
     seen.add(name)
     details = m.get("details") if isinstance(m.get("details"), dict) else {}
-    params = details.get("parameter_size") if isinstance(details.get("parameter_size"), str) else ""
-    size = m.get("size") if isinstance(m.get("size"), (int, float)) and not isinstance(m.get("size"), bool) else 0
-    print(f"{name}\t{params}\t{int(size)}")
+    raw_params = details.get("parameter_size")
+    params = raw_params if isinstance(raw_params, str) and UNSAFE.search(raw_params) is None else ""
+    raw_size = m.get("size")
+    size = int(raw_size) if isinstance(raw_size, (int, float)) and not isinstance(raw_size, bool) and raw_size >= 0 else 0
+    print(f"{name}\t{params}\t{size}")
 ' 2>/dev/null
     return $?
   fi
 
   # Pure POSIX awk fallback
-  awk '
+  LC_ALL=C awk '
   { src = src $0 "\n" }
   END {
     len = length(src)
@@ -410,9 +469,10 @@ for m in data["models"]:
           obj = substr(src, obj_start, i - obj_start + 1)
           name = extract_str(obj, "name")
           if (name == "") name = extract_str(obj, "model")
-          if (name != "" && !(name in seen)) {
+          if (name != "" && name != "\001" && substr(name, 1, 1) != "-" && !(name in seen)) {
             seen[name] = 1
             params = extract_str(obj, "parameter_size")
+            if (params == "\001") params = ""
             size = extract_num(obj, "size")
             if (size == "") size = "0"
             printf "%s\t%s\t%s\n", name, params, size
@@ -425,17 +485,38 @@ for m in data["models"]:
     }
     exit 1
   }
-  function extract_str(s, key,    pat, rest, out, j, ch, e) {
+  function is_unsafe(s) {
+    return (s ~ /[\001-\037\177]/ || s ~ /\302[\200-\237]/ || s ~ /\342\200[\252-\256]/ || s ~ /\342\201[\246-\251]/)
+  }
+  function extract_str(s, key,    pat, rest, out, j, ch, e, hex, bad) {
     pat = "\"" key "\"[[:space:]]*:[[:space:]]*\""
     if (match(s, pat) == 0) return ""
     rest = substr(s, RSTART + RLENGTH)
     out = ""
     e = 0
+    bad = 0
     for (j = 1; j <= length(rest); j++) {
       ch = substr(rest, j, 1)
-      if (e) { out = out ch; e = 0 }
+      if (e) {
+        if (ch == "b" || ch == "f" || ch == "n" || ch == "r" || ch == "t") { bad = 1 }
+        else if (ch == "u") {
+          hex = tolower(substr(rest, j + 1, 4))
+          if (hex !~ /^[0-9a-f][0-9a-f][0-9a-f][0-9a-f]$/ || hex ~ /^00[01]/ || hex == "007f" || hex ~ /^00[89]/ || hex ~ /^202[a-e]/ || hex ~ /^206[6-9]/) {
+            bad = 1
+          } else {
+            out = out "\\u" hex
+          }
+          j += 4
+        } else {
+          out = out ch
+        }
+        e = 0
+      }
       else if (ch == "\\") { e = 1 }
-      else if (ch == "\"") { return out }
+      else if (ch == "\"") {
+        if (bad || is_unsafe(out)) return "\001"
+        return out
+      }
       else { out = out ch }
     }
     return ""
@@ -790,6 +871,8 @@ launch_model() {
   local requested_target="$2"
   local host="$3"
 
+  validate_model_name "$model"
+
   local target ollama_bin os_name cwd cmd_str env_model env_host
   target="$(resolve_target "$requested_target")"
   ollama_bin="$(detect_ollama_bin)"
@@ -1073,8 +1156,11 @@ EOF
         rest="${row#*$'\t'}"
         params="${rest%%$'\t'*}"
         size="${rest#*$'\t'}"
+        case "$size" in
+          ''|*[!0-9]*) size=0 ;;
+        esac
         [[ -n "$out" ]] && out="${out},"
-        out="${out}{\"name\":\"$(json_escape "$name")\",\"params\":\"$(json_escape "$params")\",\"size\":${size:-0}}"
+        out="${out}{\"name\":\"$(json_escape "$name")\",\"params\":\"$(json_escape "$params")\",\"size\":${size}}"
       done
     fi
     printf '[%s]\n' "$out"

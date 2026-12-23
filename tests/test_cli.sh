@@ -304,6 +304,60 @@ for bad_json in '{"message":"wrong shape"}' 'not-json' ''; do
   done
 done
 
+# Hostile server responses: flag-like names, control/escape sequences, C1/bidi controls, and tab injection
+cat > "$STATE_DIR/tags.json" <<'EOF'
+{
+  "models": [
+    {"name": "--insecure", "size": 1024, "details": {"parameter_size": "1B"}},
+    {"name": "", "model": "-h", "size": 1024, "details": {"parameter_size": "1B"}},
+    {"name": "\u001b]52;c;cHduZWQ=\u0007evil:latest", "size": 1024, "details": {"parameter_size": "3B"}},
+    {"name": "llama\u001b[2J:latest", "size": 1024, "details": {"parameter_size": "3B"}},
+    {"name": "qwen\u009b31m:8b", "size": 1024, "details": {"parameter_size": "8B"}},
+    {"name": "gemma\u202e:2b", "size": 1024, "details": {"parameter_size": "2B"}},
+    {"name": "tab\tname:1b", "size": 1024, "details": {"parameter_size": "1B"}},
+    {"name": "phi3:mini", "size": 1073741824, "details": {"parameter_size": "3B\t0,\"injected\":true"}},
+    {"name": "mistral:7b", "size": 2147483648, "details": {"parameter_size": "\u001b[31m7B"}}
+  ]
+}
+EOF
+cat > "$STATE_DIR/ps.json" <<'EOF'
+{
+  "models": [
+    {"name": "--verbose"},
+    {"name": "\u001b]52;c;cHduZWQ=\u0007evil:latest"},
+    {"name": "qwen\u009b31m:8b"},
+    {"name": "gemma\u202e:2b"},
+    {"name": "phi3:mini"}
+  ]
+}
+EOF
+for backend in jq python3 awk; do
+  if [[ "$backend" != "awk" ]] && ! command -v "$backend" >/dev/null 2>&1; then
+    continue
+  fi
+  out="$(WEZTERM_OLLAMA_JSON_PARSER="$backend" WEZTERM_OLLAMA_CACHE_TTL=0 run_cli models)"
+  assert_eq "$out" $'phi3:mini\nmistral:7b' "hostile/flag model names dropped via $backend"
+
+  out="$(WEZTERM_OLLAMA_JSON_PARSER="$backend" WEZTERM_OLLAMA_CACHE_TTL=0 run_cli models --json)"
+  assert_eq "$out" '[{"name":"phi3:mini","params":"","size":1073741824},{"name":"mistral:7b","params":"","size":2147483648}]' "unsafe parameter_size cleared without JSON injection via $backend"
+
+  out="$(WEZTERM_OLLAMA_JSON_PARSER="$backend" WEZTERM_OLLAMA_CACHE_TTL=0 run_cli models --running)"
+  assert_eq "$out" "phi3:mini" "hostile/flag running models dropped via $backend"
+
+  out="$(WEZTERM_OLLAMA_JSON_PARSER="$backend" WEZTERM_OLLAMA_CACHE_TTL=0 run_cli status --format starship)"
+  assert_eq "$out" "🦙 phi3" "status ignores hostile running models via $backend"
+done
+
+# Leading-dash and control-char model names rejected before launching ollama
+for bad_model in "--insecure" "-h" $'bad\033[31mmodel' $'bad\tmodel'; do
+  set +e
+  err="$(run_cli chat -- "$bad_model" --target inplace 2>&1)"
+  rc=$?
+  set -e
+  assert_exit "$rc" 1 "unsafe/flag chat model rejected"
+  assert_contains "$err" "invalid model name" "unsafe/flag chat model error message"
+done
+
 # ---------------------------------------------------------------------------
 # 4. pick (--print, fzf, select fallback, cancel)
 # ---------------------------------------------------------------------------
