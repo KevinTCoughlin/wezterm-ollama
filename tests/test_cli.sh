@@ -519,6 +519,12 @@ for backend in jq python3 awk; do
   assert_eq "$out" "llama3.2:latest" "sessions reads model from JSON session file via $backend"
 done
 
+# An object inside a root array has no top-level session model.
+rm -rf "${SESSIONS_DIR:?}"/*
+echo '[{"model":"nested"}]' > "$SESSIONS_DIR/fallback_2026-01-05.json"
+out="$(WEZTERM_OLLAMA_JSON_PARSER=awk WEZTERM_OLLAMA_SESSIONS_DIR="$SESSIONS_DIR" MOCK_FZF_LINE=1 run_cli sessions --print)"
+assert_eq "$out" "fallback" "awk ignores session models inside a root array"
+
 # Legacy empty session file with underscores in model name preserves model prefix
 rm -rf "${SESSIONS_DIR:?}"/*
 touch "$SESSIONS_DIR/qwen_2.5_2026-01-05.json"

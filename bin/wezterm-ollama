@@ -568,7 +568,7 @@ print(model)
   { src = src $0 "\n" }
   END {
     len = length(src)
-    if (len == 0) exit 1
+    if (src !~ /^[[:space:]]*[{]/) exit 1
     depth = 0
     in_str = 0
     esc = 0
