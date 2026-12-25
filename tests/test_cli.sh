@@ -557,6 +557,61 @@ set -e
 assert_exit "$rc" 1 "chat stops parsing options after --"
 assert_contains "$err" "unexpected argument" "chat reports unexpected positional arg after --"
 
+# Host URLs containing control characters or C1/bidi controls are rejected
+for bad_host in $'http://127.0.0.1:11434\x1b]0;pwned\x07' $'http://127.0.0.1:11434/\xc2\x9b31m' $'http://127.0.0.1:11434/\xe2\x80\xae'; do
+  set +e
+  err="$(OLLAMA_HOST="$bad_host" run_cli status --format json 2>&1)"
+  rc=$?
+  set -e
+  assert_exit "$rc" 1 "host with control/bidi characters rejected"
+  assert_contains "$err" "control characters" "host control error is actionable"
+done
+
+# Scheme-less OLLAMA_HOST shorthands match Ollama CLI (default port 11434, host 127.0.0.1, IPv6 brackets)
+reset_state
+cat > "$STATE_DIR/ps.json" <<'EOF'
+{"models":[]}
+EOF
+for pair in \
+  "0.0.0.0|http://0.0.0.0:11434" \
+  "gpu-box|http://gpu-box:11434" \
+  ":8080|http://127.0.0.1:8080" \
+  "::1|http://[::1]:11434" \
+  "[::1]|http://[::1]:11434" \
+  "[::1]:9000|http://[::1]:9000" \
+  '  "gpu-box:11500"  |http://gpu-box:11500'
+do
+  raw_host="${pair%%|*}"
+  expected_host="${pair#*|}"
+  out="$(OLLAMA_HOST="$raw_host" WEZTERM_OLLAMA_CACHE_TTL=0 run_cli status --format json)"
+  assert_contains "$out" "\"host\":\"$expected_host\"" "OLLAMA_HOST=$raw_host normalized to $expected_host"
+done
+
+# curl disables URL globbing and bounds response size
+reset_state
+cat > "$STATE_DIR/ps.json" <<'EOF'
+{"models":[{"name":"llama3.2:latest"}]}
+EOF
+out="$(WEZTERM_OLLAMA_CACHE_TTL=0 run_cli status --format plain)"
+assert_eq "$out" "🦙 ● llama3.2" "status succeeds with bounded curl flags"
+curl_args="$(cat "$STATE_DIR/curl.calls")"
+assert_contains "$curl_args" "--globoff" "curl runs with --globoff"
+assert_contains "$curl_args" "--max-filesize 8388608" "curl bounds response size"
+
+# Symlinked WEZTERM_OLLAMA_SESSIONS_DIR lists regular session files while ignoring symlinked .json entries inside
+reset_state
+mkdir -p "$TMPDIR_TEST/real-sessions"
+cat > "$TMPDIR_TEST/real-sessions/20261201T100000Z-a1b2c3d4.json" <<'EOF'
+{"format":"wezterm-ollama-session","version":1,"model":"llama3.2:latest","messages":[{"role":"user","content":"hi"}]}
+EOF
+cat > "$TMPDIR_TEST/outside.json" <<'EOF'
+{"format":"wezterm-ollama-session","version":1,"model":"outside-secret","messages":[{"role":"user","content":"hi"}]}
+EOF
+ln -s "$TMPDIR_TEST/outside.json" "$TMPDIR_TEST/real-sessions/20261202T100000Z-ffffffff.json"
+ln -s "$TMPDIR_TEST/real-sessions" "$TMPDIR_TEST/symlink-sessions"
+out="$(WEZTERM_OLLAMA_SESSIONS_DIR="$TMPDIR_TEST/symlink-sessions" MOCK_FZF_LINE=1 run_cli sessions --print)"
+assert_eq "$out" "llama3.2:latest" "sessions traverses symlinked sessions dir and ignores symlinked session files inside"
+
 # ---------------------------------------------------------------------------
 # 8. Shell integration smoke tests (POSIX sh, bash, zsh)
 # ---------------------------------------------------------------------------

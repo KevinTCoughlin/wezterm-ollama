@@ -11,6 +11,7 @@ DEFAULT_HOST="http://127.0.0.1:11434"
 DEFAULT_ICON="🦙"
 DEFAULT_STATUS_TTL=15
 DEFAULT_MODELS_TTL=30
+MAX_RESPONSE_BYTES=8388608
 
 # ---------------------------------------------------------------------------
 # Helpers (zero-fork hot path where possible for <5ms Starship cache hits)
@@ -35,6 +36,38 @@ warn() {
   printf 'wezterm-ollama: %s\n' "$*" >&2
 }
 
+# Returns 0 if string contains C0/DEL, C1 controls (U+0080..U+009F),
+# or bidi overrides/isolates (U+202A..U+202E, U+2066..U+2069). Zero-fork.
+has_unsafe_terminal_chars() {
+  local s="$1"
+  local LC_ALL=C
+  case "$s" in
+    *[[:cntrl:]]*|*$'\xc2'[$'\x80'-$'\x9f']*|*$'\xe2\x80'[$'\xaa'-$'\xae']*|*$'\xe2\x81'[$'\xa6'-$'\xa9']*)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+# Validates a numeric port string (1..65535); sets NORMALIZED_PORT (zero-fork).
+set_normalized_port() {
+  local p="$1"
+  local fallback="$2"
+  case "$p" in
+    ''|*[!0-9]*)
+      NORMALIZED_PORT="$fallback"
+      return
+      ;;
+  esac
+  # Strip leading zeros before integer checks to avoid octal parsing or overflow.
+  local trimmed="${p#"${p%%[!0]*}"}"
+  if [[ -z "$trimmed" || ${#trimmed} -gt 5 ]] || (( trimmed > 65535 )); then
+    NORMALIZED_PORT="$fallback"
+  else
+    NORMALIZED_PORT="$p"
+  fi
+}
+
 # Sets global NORMALIZED_HOST (zero-fork hot path; calls die directly in main shell).
 set_normalized_host() {
   local raw="${1:-$DEFAULT_HOST}"
@@ -42,7 +75,15 @@ set_normalized_host() {
     raw="$DEFAULT_HOST"
   fi
 
-  # Strip leading/trailing whitespace
+  # Strip leading/trailing whitespace and optional surrounding quotes (matching ollama CLI)
+  raw="${raw#"${raw%%[![:space:]]*}"}"
+  raw="${raw%"${raw##*[![:space:]]}"}"
+  while [[ "$raw" == \"* || "$raw" == \'* ]]; do
+    raw="${raw#?}"
+  done
+  while [[ "$raw" == *\" || "$raw" == *\' ]]; do
+    raw="${raw%?}"
+  done
   raw="${raw#"${raw%%[![:space:]]*}"}"
   raw="${raw%"${raw##*[![:space:]]}"}"
 
@@ -56,6 +97,9 @@ set_normalized_host() {
       die "OLLAMA_HOST must not contain whitespace"
       ;;
   esac
+  if has_unsafe_terminal_chars "$raw"; then
+    die "OLLAMA_HOST must not contain control characters"
+  fi
 
   if [[ "$raw" == *"://"* ]]; then
     case "$raw" in
@@ -65,8 +109,45 @@ set_normalized_host() {
         ;;
     esac
   else
-    # Match Ollama CLI convention (e.g. OLLAMA_HOST=127.0.0.1:11434)
-    raw="http://$raw"
+    # Match Ollama CLI convention (envconfig.Host): default scheme http,
+    # default host 127.0.0.1, default port 11434, bracketed IPv6.
+    local hostport="$raw"
+    local path=""
+    if [[ "$raw" == */* ]]; then
+      hostport="${raw%%/*}"
+      path="/${raw#*/}"
+    fi
+    if [[ -n "$hostport" ]]; then
+      local host="" port=""
+      if [[ "$hostport" == \[*\]* ]]; then
+        if [[ "$hostport" == *\]:* ]]; then
+          host="${hostport%%]:*}]"
+          port="${hostport#*]:}"
+          set_normalized_port "$port" "11434"
+          hostport="${host}:${NORMALIZED_PORT}"
+        else
+          hostport="${hostport}:11434"
+        fi
+      elif [[ "$hostport" == :* && "${hostport#:}" != *:* ]]; then
+        set_normalized_port "${hostport#:}" "11434"
+        hostport="127.0.0.1:${NORMALIZED_PORT}"
+      elif [[ "$hostport" == *:*:* ]]; then
+        host="${hostport#[}"
+        host="${host%]}"
+        hostport="[${host}]:11434"
+      elif [[ "$hostport" == *:* ]]; then
+        host="${hostport%%:*}"
+        port="${hostport#*:}"
+        if [[ -z "$host" ]]; then
+          host="127.0.0.1"
+        fi
+        set_normalized_port "$port" "11434"
+        hostport="${host}:${NORMALIZED_PORT}"
+      else
+        hostport="${hostport}:11434"
+      fi
+    fi
+    raw="http://${hostport}${path}"
   fi
 
   local after_scheme="${raw#*://}"
@@ -212,8 +293,10 @@ fetch_endpoint() {
   fi
 
   curl --fail --silent --show-error \
+    --globoff \
     --connect-timeout "$connect_timeout" \
     --max-time "$max_time" \
+    --max-filesize "$MAX_RESPONSE_BYTES" \
     -- "${host}${path}" 2>/dev/null
 }
 
@@ -1499,7 +1582,7 @@ EOF
     if [[ -n "$base" ]]; then
       names[${#names[@]}]="$base"
     fi
-  done < <(find "$sessions_dir" -maxdepth 1 -name '*.json' -type f 2>/dev/null | LC_ALL=C sort -r)
+  done < <(find -H "$sessions_dir" -maxdepth 1 -name '*.json' -type f 2>/dev/null | LC_ALL=C sort -r)
 
   if (( ${#names[@]} == 0 )); then
     die "no saved sessions found in $sessions_dir"
