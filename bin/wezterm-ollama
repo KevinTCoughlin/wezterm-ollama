@@ -11,6 +11,7 @@ DEFAULT_HOST="http://127.0.0.1:11434"
 DEFAULT_ICON="🦙"
 DEFAULT_STATUS_TTL=15
 DEFAULT_MODELS_TTL=30
+MAX_RESPONSE_BYTES=8388608
 
 # ---------------------------------------------------------------------------
 # Helpers (zero-fork hot path where possible for <5ms Starship cache hits)
@@ -212,8 +213,10 @@ fetch_endpoint() {
   fi
 
   curl --fail --silent --show-error \
+    --globoff \
     --connect-timeout "$connect_timeout" \
     --max-time "$max_time" \
+    --max-filesize "$MAX_RESPONSE_BYTES" \
     -- "${host}${path}" 2>/dev/null
 }
 
@@ -564,7 +567,10 @@ print(model)
     return $?
   fi
 
-  awk '
+  LC_ALL=C awk '
+  function is_unsafe(s) {
+    return (s ~ /[\001-\037\177]/ || s ~ /\302[\200-\237]/ || s ~ /\342\200[\252-\256]/ || s ~ /\342\201[\246-\251]/)
+  }
   { src = src $0 "\n" }
   END {
     len = length(src)
@@ -589,11 +595,27 @@ print(model)
             val = substr(rest, RSTART + RLENGTH)
             out = ""
             e = 0
+            bad = 0
             for (j = 1; j <= length(val); j++) {
               ch = substr(val, j, 1)
-              if (e) { out = out ch; e = 0 }
+              if (e) {
+                if (ch == "b" || ch == "f" || ch == "n" || ch == "r" || ch == "t") { bad = 1 }
+                else if (ch == "u") {
+                  hex = tolower(substr(val, j + 1, 4))
+                  if (hex !~ /^[0-9a-f][0-9a-f][0-9a-f][0-9a-f]$/ || hex ~ /^00[01]/ || hex == "007f" || hex ~ /^00[89]/ || hex ~ /^202[a-e]/ || hex ~ /^206[6-9]/) {
+                    bad = 1
+                  } else {
+                    out = out "\\u" hex
+                  }
+                  j += 4
+                } else {
+                  out = out ch
+                }
+                e = 0
+              }
               else if (ch == "\\") { e = 1 }
               else if (ch == "\"") {
+                if (bad || is_unsafe(out)) { print "\001"; exit 0 }
                 if (out == "") exit 1
                 print out
                 exit 0
@@ -1496,7 +1518,7 @@ EOF
     [[ -z "$file" ]] && continue
     base="${file##*/}"
     base="${base%.json}"
-    if [[ -n "$base" ]]; then
+    if [[ -n "$base" ]] && ! is_unsafe_text "$base"; then
       names[${#names[@]}]="$base"
     fi
   done < <(find "$sessions_dir" -maxdepth 1 -name '*.json' -type f 2>/dev/null | LC_ALL=C sort -r)

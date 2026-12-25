@@ -558,6 +558,45 @@ assert_exit "$rc" 1 "chat stops parsing options after --"
 assert_contains "$err" "unexpected argument" "chat reports unexpected positional arg after --"
 
 # ---------------------------------------------------------------------------
+# 7b. Hardened curl flags and session safety (JSON escapes + filenames)
+# ---------------------------------------------------------------------------
+reset_state
+cat > "$STATE_DIR/ps.json" <<'EOF'
+{"models":[{"name":"phi3:mini"}]}
+EOF
+WEZTERM_OLLAMA_CACHE_TTL=0 run_cli status --format plain >/dev/null
+curl_line="$(tail -n 1 "$STATE_DIR/curl.calls")"
+assert_contains " $curl_line " " --globoff " "curl uses --globoff"
+assert_contains " $curl_line " " --max-filesize " "curl bounds response size with --max-filesize"
+
+# sessions rejects session JSON files whose model contains C0/C1/bidi escapes across all parsers
+rm -rf "${SESSIONS_DIR:?}"/*
+cat > "$SESSIONS_DIR/20261201T100000Z-deadbeef.json" <<'EOF'
+{"format":"wezterm-ollama-session","version":1,"model":"bad\u009d52;c;cHduZWQ=\u009c","messages":[{"role":"user","content":"hi"}]}
+EOF
+for backend in jq python3 awk; do
+  if [[ "$backend" != "awk" ]] && ! command -v "$backend" >/dev/null 2>&1; then
+    continue
+  fi
+  set +e
+  err="$(WEZTERM_OLLAMA_JSON_PARSER="$backend" WEZTERM_OLLAMA_SESSIONS_DIR="$SESSIONS_DIR" MOCK_FZF_LINE=1 run_cli sessions --print 2>&1)"
+  rc=$?
+  set -e
+  assert_exit "$rc" 1 "sessions rejects C1 model from JSON via $backend"
+  assert_contains "$err" "invalid model name" "sessions reports invalid model name via $backend"
+done
+
+# sessions skips filenames containing control characters or tabs
+rm -rf "${SESSIONS_DIR:?}"/*
+touch "$SESSIONS_DIR/$(printf 'evil\033[31m_2026.json')"
+touch "$SESSIONS_DIR/$(printf 'tab\tname_2026.json')"
+touch "$SESSIONS_DIR/safe_2026-01-01.json"
+out="$(WEZTERM_OLLAMA_SESSIONS_DIR="$SESSIONS_DIR" MOCK_FZF_LINE=1 run_cli sessions --print)"
+assert_eq "$out" "safe" "sessions skips filenames with control characters or tabs"
+fzf_in="$(cat "$STATE_DIR/fzf.input")"
+assert_eq "$fzf_in" $'safe_2026-01-01\tsafe_2026-01-01' "only safe session filename reaches picker"
+
+# ---------------------------------------------------------------------------
 # 8. Shell integration smoke tests (POSIX sh, bash, zsh)
 # ---------------------------------------------------------------------------
 sh -c ". '$REPO_ROOT/shell/wezterm-ollama.sh' && type ollama_pick >/dev/null && type ollama_status >/dev/null"
