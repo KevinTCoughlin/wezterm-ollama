@@ -684,6 +684,11 @@ print(model)
                   hex = tolower(substr(val, j + 1, 4))
                   if (hex !~ /^[0-9a-f][0-9a-f][0-9a-f][0-9a-f]$/ || hex ~ /^00[01]/ || hex == "007f" || hex ~ /^00[89]/ || hex ~ /^202[a-e]/ || hex ~ /^206[6-9]/) {
                     bad = 1
+                  } else if (hex ~ /^00[2-7]/) {
+                    # Decode printable ASCII without relying on gawk strtonum.
+                    hi = substr(hex, 3, 1)
+                    lo = index("0123456789abcdef", substr(hex, 4, 1)) - 1
+                    out = out sprintf("%c", hi * 16 + lo)
                   } else {
                     out = out "\\u" hex
                   }
