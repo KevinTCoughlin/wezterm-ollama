@@ -293,14 +293,17 @@ for backend in jq python3 awk; do
 done
 
 # Malformed & wrong-shape JSON treated as unavailable
-for bad_json in '{"message":"wrong shape"}' 'not-json' ''; do
+for bad_json in '{"message":"wrong shape"}' '[{"models":[{"name":"nested"}]}]' '{"nested":{"models":[{"name":"nested"}]}}' 'not-json' ''; do
   printf '%s' "$bad_json" > "$STATE_DIR/ps.json"
+  printf '%s' "$bad_json" > "$STATE_DIR/tags.json"
   for backend in jq python3 awk; do
     if [[ "$backend" != "awk" ]] && ! command -v "$backend" >/dev/null 2>&1; then
       continue
     fi
     out="$(WEZTERM_OLLAMA_JSON_PARSER="$backend" WEZTERM_OLLAMA_CACHE_TTL=0 run_cli status --format plain)"
     assert_eq "$out" "🦙 ○ off" "bad JSON ($backend) treated as stopped"
+    out="$(WEZTERM_OLLAMA_JSON_PARSER="$backend" WEZTERM_OLLAMA_CACHE_TTL=0 run_cli models --json || true)"
+    assert_eq "$out" "[]" "bad tags JSON ($backend) treated as empty"
   done
 done
 
@@ -309,14 +312,16 @@ cat > "$STATE_DIR/tags.json" <<'EOF'
 {
   "models": [
     {"name": "--insecure", "size": 1024, "details": {"parameter_size": "1B"}},
+    {"name": "\u002d\u002dinsecure", "size": 1024, "details": {"parameter_size": "1B"}},
     {"name": "", "model": "-h", "size": 1024, "details": {"parameter_size": "1B"}},
     {"name": "\u001b]52;c;cHduZWQ=\u0007evil:latest", "size": 1024, "details": {"parameter_size": "3B"}},
     {"name": "llama\u001b[2J:latest", "size": 1024, "details": {"parameter_size": "3B"}},
     {"name": "qwen\u009b31m:8b", "size": 1024, "details": {"parameter_size": "8B"}},
     {"name": "gemma\u202e:2b", "size": 1024, "details": {"parameter_size": "2B"}},
     {"name": "tab\tname:1b", "size": 1024, "details": {"parameter_size": "1B"}},
-    {"name": "phi3:mini", "size": 1073741824, "details": {"parameter_size": "3B\t0,\"injected\":true"}},
-    {"name": "mistral:7b", "size": 2147483648, "details": {"parameter_size": "\u001b[31m7B"}}
+    {"name": "phi3\u003amini", "size": 1073741824, "details": {"parameter_size": "3B\t0,\"injected\":true"}},
+    {"name": "mistral:7b", "size": 2147483648, "details": {"parameter_size": "\u001b[31m7B"}},
+    {"name": "gemma\u003a2b", "size": 536870912, "details": {"parameter_size": "2\u0042"}}
   ]
 }
 EOF
@@ -324,10 +329,11 @@ cat > "$STATE_DIR/ps.json" <<'EOF'
 {
   "models": [
     {"name": "--verbose"},
+    {"name": "\u002d\u002dverbose"},
     {"name": "\u001b]52;c;cHduZWQ=\u0007evil:latest"},
     {"name": "qwen\u009b31m:8b"},
     {"name": "gemma\u202e:2b"},
-    {"name": "phi3:mini"}
+    {"name": "phi3\u003amini"}
   ]
 }
 EOF
@@ -336,10 +342,10 @@ for backend in jq python3 awk; do
     continue
   fi
   out="$(WEZTERM_OLLAMA_JSON_PARSER="$backend" WEZTERM_OLLAMA_CACHE_TTL=0 run_cli models)"
-  assert_eq "$out" $'phi3:mini\nmistral:7b' "hostile/flag model names dropped via $backend"
+  assert_eq "$out" $'phi3:mini\nmistral:7b\ngemma:2b' "hostile/flag model names dropped via $backend"
 
   out="$(WEZTERM_OLLAMA_JSON_PARSER="$backend" WEZTERM_OLLAMA_CACHE_TTL=0 run_cli models --json)"
-  assert_eq "$out" '[{"name":"phi3:mini","params":"","size":1073741824},{"name":"mistral:7b","params":"","size":2147483648}]' "unsafe parameter_size cleared without JSON injection via $backend"
+  assert_eq "$out" '[{"name":"phi3:mini","params":"","size":1073741824},{"name":"mistral:7b","params":"","size":2147483648},{"name":"gemma:2b","params":"2B","size":536870912}]' "unsafe parameter_size cleared without JSON injection via $backend"
 
   out="$(WEZTERM_OLLAMA_JSON_PARSER="$backend" WEZTERM_OLLAMA_CACHE_TTL=0 run_cli models --running)"
   assert_eq "$out" "phi3:mini" "hostile/flag running models dropped via $backend"
