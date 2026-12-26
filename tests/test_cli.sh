@@ -630,19 +630,24 @@ assert_contains " $curl_line " " --max-filesize " "curl bounds response size wit
 
 # sessions rejects session JSON files whose model contains C0/C1/bidi escapes across all parsers
 rm -rf "${SESSIONS_DIR:?}"/*
-cat > "$SESSIONS_DIR/20261201T100000Z-deadbeef.json" <<'EOF'
-{"format":"wezterm-ollama-session","version":1,"model":"bad\u009d52;c;cHduZWQ=\u009c","messages":[{"role":"user","content":"hi"}]}
-EOF
-for backend in jq python3 awk; do
-  if [[ "$backend" != "awk" ]] && ! command -v "$backend" >/dev/null 2>&1; then
-    continue
-  fi
-  set +e
-  err="$(WEZTERM_OLLAMA_JSON_PARSER="$backend" WEZTERM_OLLAMA_SESSIONS_DIR="$SESSIONS_DIR" MOCK_FZF_LINE=1 run_cli sessions --print 2>&1)"
-  rc=$?
-  set -e
-  assert_exit "$rc" 1 "sessions rejects C1 model from JSON via $backend"
-  assert_contains "$err" "invalid model name" "sessions reports invalid model name via $backend"
+for bad_model_json in \
+  '{"format":"wezterm-ollama-session","version":1,"model":"bad\u009d52;c;cHduZWQ=\u009c","messages":[{"role":"user","content":"hi"}]}' \
+  '{"format":"wezterm-ollama-session","version":1,"model":"llama3\u0000evil","messages":[{"role":"user","content":"hi"}]}' \
+  '{"format":"wezterm-ollama-session","version":1,"model":"llama3\n","messages":[{"role":"user","content":"hi"}]}' \
+  '{"format":"wezterm-ollama-session","version":1,"model":"\n","messages":[{"role":"user","content":"hi"}]}'
+do
+  printf '%s\n' "$bad_model_json" > "$SESSIONS_DIR/fallback_20261201T100000Z-deadbeef.json"
+  for backend in jq python3 awk; do
+    if [[ "$backend" != "awk" ]] && ! command -v "$backend" >/dev/null 2>&1; then
+      continue
+    fi
+    set +e
+    err="$(WEZTERM_OLLAMA_JSON_PARSER="$backend" WEZTERM_OLLAMA_SESSIONS_DIR="$SESSIONS_DIR" MOCK_FZF_LINE=1 run_cli sessions --print 2>&1)"
+    rc=$?
+    set -e
+    assert_exit "$rc" 1 "sessions rejects unsafe model from JSON via $backend ($bad_model_json)"
+    assert_contains "$err" "invalid model name" "sessions reports invalid model name via $backend"
+  done
 done
 
 # sessions skips filenames containing control characters or tabs
