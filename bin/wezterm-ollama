@@ -621,8 +621,16 @@ parse_session_model() {
 
   if [[ "$parser" == "jq" || ( "$parser" == "auto" && -n "$(command -v jq 2>/dev/null || true)" ) ]]; then
     jq -rs '
+      def safe_text:
+        type == "string" and (
+          explode | all(
+            (. >= 32) and (. < 127 or . > 159)
+            and (. < 8234 or . > 8238)
+            and (. < 8294 or . > 8297)
+          )
+        );
       if length == 1 and (.[0] | type) == "object" and (.[0].model | type) == "string" and (.[0].model | length) > 0 then
-        .[0].model
+        if (.[0].model | safe_text) then .[0].model else "\u0001" end
       else
         error("missing model")
       end
@@ -632,7 +640,8 @@ parse_session_model() {
 
   if [[ "$parser" == "python3" || ( "$parser" == "auto" && -n "$(command -v python3 2>/dev/null || true)" ) ]]; then
     python3 -c '
-import json, sys
+import json, re, sys
+UNSAFE = re.compile(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
 try:
     data = json.load(sys.stdin)
 except Exception:
@@ -642,7 +651,7 @@ if not isinstance(data, dict):
 model = data.get("model")
 if not isinstance(model, str) or not model:
     sys.exit(1)
-print(model)
+print("\x01" if UNSAFE.search(model) is not None else model)
 ' 2>/dev/null
     return $?
   fi
