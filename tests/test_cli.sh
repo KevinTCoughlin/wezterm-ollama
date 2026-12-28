@@ -529,6 +529,10 @@ printf '%s\n' '{"model":"llama3.2\u003alatest"}' > "$SESSIONS_DIR/fallback_2026-
 out="$(WEZTERM_OLLAMA_JSON_PARSER=awk WEZTERM_OLLAMA_SESSIONS_DIR="$SESSIONS_DIR" MOCK_FZF_LINE=1 run_cli sessions --print)"
 assert_eq "$out" "llama3.2:latest" "awk decodes escaped ASCII in session model names"
 
+printf '%s\n' '{"m\u006fdel":"llama3.2:latest"}' > "$SESSIONS_DIR/fallback_2026-01-05.json"
+out="$(WEZTERM_OLLAMA_JSON_PARSER=awk WEZTERM_OLLAMA_SESSIONS_DIR="$SESSIONS_DIR" MOCK_FZF_LINE=1 run_cli sessions --print)"
+assert_eq "$out" "llama3.2:latest" "awk decodes escaped ASCII in the session model key"
+
 # Legacy empty session file with underscores in model name preserves model prefix
 rm -rf "${SESSIONS_DIR:?}"/*
 touch "$SESSIONS_DIR/qwen_2.5_2026-01-05.json"
