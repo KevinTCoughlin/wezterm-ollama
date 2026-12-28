@@ -605,12 +605,48 @@ for pair in \
   "::1|http://[::1]:11434" \
   "[::1]|http://[::1]:11434" \
   "[::1]:9000|http://[::1]:9000" \
-  '  "gpu-box:11500"  |http://gpu-box:11500'
+  '  "gpu-box:11500"  |http://gpu-box:11500' \
+  "gpu-box:0|http://gpu-box:11434" \
+  ":0|http://127.0.0.1:11434" \
+  "gpu-box:00080|http://gpu-box:80" \
+  "gpu-box:011434|http://gpu-box:11434" \
+  "[::1]:00080|http://[::1]:80" \
+  ":00080|http://127.0.0.1:80" \
+  "http://gpu-box:0|http://gpu-box:80" \
+  "https://gpu-box:00000|https://gpu-box:443" \
+  "http://localhost:00080|http://localhost:80" \
+  "http://[::1]:0|http://[::1]:80" \
+  "http://user:pass@gpu-box:00080/base|http://user:pass@gpu-box:80/base" \
+  "http://gpu-box:00080?v=1|http://gpu-box:80?v=1" \
+  "http://gpu-box:99999|http://gpu-box:80" \
+  "http://gpu-box|http://gpu-box"
 do
   raw_host="${pair%%|*}"
   expected_host="${pair#*|}"
   out="$(OLLAMA_HOST="$raw_host" WEZTERM_OLLAMA_CACHE_TTL=0 run_cli status --format json)"
   assert_contains "$out" "\"host\":\"$expected_host\"" "OLLAMA_HOST=$raw_host normalized to $expected_host"
+done
+
+# Leading-zero ports and default-port fallbacks share the same cache key
+reset_state
+cat > "$STATE_DIR/ps.json" <<'EOF'
+{"models":[{"name":"llama3.2:latest"}]}
+EOF
+out="$(OLLAMA_HOST="http://localhost:00080" run_cli status --format plain)"
+assert_eq "$out" "🦙 ● llama3.2" "leading-zero port fetches status"
+out="$(OLLAMA_HOST="http://localhost:80" run_cli status --format plain)"
+assert_eq "$out" "🦙 ● llama3.2" "canonical port reuses cache from leading-zero port"
+curl_count="$(wc -l < "$STATE_DIR/curl.calls" | tr -d ' ')"
+assert_eq "$curl_count" "1" "leading-zero and canonical port share cache key"
+
+# Host URLs with empty authority before query/fragment or after userinfo are rejected
+for bad_host in "http://?foo=bar" "http://#frag" "http://user@/path"; do
+  set +e
+  err="$(OLLAMA_HOST="$bad_host" run_cli status 2>&1)"
+  rc=$?
+  set -e
+  assert_exit "$rc" 1 "empty-authority host rejected: $bad_host"
+  assert_contains "$err" "must include a hostname" "empty-authority error actionable"
 done
 
 # curl disables URL globbing and bounds response size
