@@ -64,7 +64,7 @@ set_normalized_port() {
   if [[ -z "$trimmed" || ${#trimmed} -gt 5 ]] || (( trimmed > 65535 )); then
     NORMALIZED_PORT="$fallback"
   else
-    NORMALIZED_PORT="$p"
+    NORMALIZED_PORT="$trimmed"
   fi
 }
 
@@ -102,12 +102,49 @@ set_normalized_host() {
   fi
 
   if [[ "$raw" == *"://"* ]]; then
+    local scheme="" default_port="" rest="" hostport="" path="" host="" port=""
     case "$raw" in
-      http://*|https://*) ;;
+      http://*)
+        scheme="http"
+        default_port="80"
+        rest="${raw#http://}"
+        ;;
+      https://*)
+        scheme="https"
+        default_port="443"
+        rest="${raw#https://}"
+        ;;
       *)
         die "OLLAMA_HOST must use http:// or https://"
         ;;
     esac
+    hostport="$rest"
+    if [[ "$rest" == */* ]]; then
+      hostport="${rest%%/*}"
+      path="/${rest#*/}"
+    fi
+    if [[ -n "$hostport" && "$hostport" != *@* ]]; then
+      if [[ "$hostport" == \[*\]* ]]; then
+        if [[ "$hostport" == *\]:* ]]; then
+          host="${hostport%%]:*}]"
+          port="${hostport#*]:}"
+          set_normalized_port "$port" "$default_port"
+          hostport="${host}:${NORMALIZED_PORT}"
+        fi
+      elif [[ "$hostport" == :* && "${hostport#:}" != *:* ]]; then
+        set_normalized_port "${hostport#:}" "$default_port"
+        hostport="127.0.0.1:${NORMALIZED_PORT}"
+      elif [[ "$hostport" == *:* && "$hostport" != *:*:* ]]; then
+        host="${hostport%%:*}"
+        port="${hostport#*:}"
+        if [[ -z "$host" ]]; then
+          host="127.0.0.1"
+        fi
+        set_normalized_port "$port" "$default_port"
+        hostport="${host}:${NORMALIZED_PORT}"
+      fi
+      raw="${scheme}://${hostport}${path}"
+    fi
   else
     # Match Ollama CLI convention (envconfig.Host): default scheme http,
     # default host 127.0.0.1, default port 11434, bracketed IPv6.

@@ -602,9 +602,15 @@ for pair in \
   "0.0.0.0|http://0.0.0.0:11434" \
   "gpu-box|http://gpu-box:11434" \
   ":8080|http://127.0.0.1:8080" \
+  ":0000080|http://127.0.0.1:80" \
   "::1|http://[::1]:11434" \
   "[::1]|http://[::1]:11434" \
   "[::1]:9000|http://[::1]:9000" \
+  "http://:8080|http://127.0.0.1:8080" \
+  "http://localhost:0|http://localhost:80" \
+  "https://localhost:00000|https://localhost:443" \
+  "http://localhost:65536|http://localhost:80" \
+  "http://localhost:00080|http://localhost:80" \
   '  "gpu-box:11500"  |http://gpu-box:11500'
 do
   raw_host="${pair%%|*}"
