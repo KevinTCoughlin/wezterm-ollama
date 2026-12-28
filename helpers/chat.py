@@ -24,6 +24,7 @@ or listed. --list-sessions and --delete-session serve the plugin's picker.
 
 import argparse
 import binascii
+import http.client
 import json
 import os
 import re
@@ -213,7 +214,7 @@ def stream_reply(host, model, messages, out, style, timeout):
         if err.code == 404 and "not found" in detail:
             detail += " (pull it with: ollama pull " + model + ")"
         raise ChatError(detail or "HTTP %d" % err.code)
-    except (urllib.error.URLError, OSError, ValueError) as err:
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as err:
         reason = getattr(err, "reason", err)
         raise ChatError("cannot reach Ollama at %s: %s" % (host, reason))
 
@@ -222,34 +223,38 @@ def stream_reply(host, model, messages, out, style, timeout):
     parts = []
     thinking = False
     with response:
-        for line in read_lines(response):
-            try:
-                chunk = json.loads(line.decode("utf-8", "replace"))
-            except ValueError:
-                raise ChatError("the server sent something that is not JSON")
-            if not isinstance(chunk, dict):
-                continue
-            if isinstance(chunk.get("error"), str):
-                raise ChatError(chunk["error"])
-            message = chunk.get("message")
-            message = message if isinstance(message, dict) else {}
-            thought = message.get("thinking")
-            if isinstance(thought, str) and thought:
-                if not thinking:
-                    thinking = True
-                    out.write(style.dim("Thinking...") + "\n")
-                out.write(style.dim(thinking_filter.feed(thought)))
-                out.flush()
-            content = message.get("content")
-            if isinstance(content, str) and content:
-                if thinking:
-                    thinking = False
-                    out.write(style.dim("\n...done thinking.") + "\n\n")
-                parts.append(content)
-                out.write(content_filter.feed(content))
-                out.flush()
-            if chunk.get("done") is True:
-                break
+        try:
+            for line in read_lines(response):
+                try:
+                    chunk = json.loads(line.decode("utf-8", "replace"))
+                except ValueError:
+                    raise ChatError("the server sent something that is not JSON")
+                if not isinstance(chunk, dict):
+                    continue
+                if isinstance(chunk.get("error"), str):
+                    raise ChatError(chunk["error"])
+                message = chunk.get("message")
+                message = message if isinstance(message, dict) else {}
+                thought = message.get("thinking")
+                if isinstance(thought, str) and thought:
+                    if not thinking:
+                        thinking = True
+                        out.write(style.dim("Thinking...") + "\n")
+                    out.write(style.dim(thinking_filter.feed(thought)))
+                    out.flush()
+                content = message.get("content")
+                if isinstance(content, str) and content:
+                    if thinking:
+                        thinking = False
+                        out.write(style.dim("\n...done thinking.") + "\n\n")
+                    parts.append(content)
+                    out.write(content_filter.feed(content))
+                    out.flush()
+                if chunk.get("done") is True:
+                    break
+        except (urllib.error.URLError, http.client.HTTPException, OSError) as err:
+            reason = getattr(err, "reason", err)
+            raise ChatError("lost connection to Ollama at %s: %s" % (host, reason))
     out.write("\n\n")
     out.flush()
     return "".join(parts)

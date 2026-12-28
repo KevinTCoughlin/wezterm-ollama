@@ -240,6 +240,36 @@ class ChatClientTest(FakeServerTest):
         chat.chat("http://127.0.0.1:%d" % port, "m", out, prompt_in, chat.Style(False), timeout=5)
         self.assertIn("Error: cannot reach Ollama at http://127.0.0.1:%d" % port, out.getvalue())
 
+    def test_midstream_disconnect_becomes_chat_error(self):
+        import http.client
+        from unittest import mock
+
+        class DroppingResponse(io.BytesIO):
+            def __init__(self, payload, exc):
+                super().__init__(payload)
+                self.exc = exc
+
+            def readline(self, size=-1):
+                if self.tell() == 0:
+                    return super().readline(size)
+                raise self.exc
+
+        for exc in (ConnectionResetError("reset by peer"), TimeoutError("timed out"),
+                    http.client.IncompleteRead(b"partial", 10)):
+            resp = DroppingResponse(b'{"message":{"content":"hi "},"done":false}\n', exc)
+            out = io.StringIO()
+            inputs = ["hi"]
+
+            def prompt_in(_):
+                if not inputs:
+                    raise EOFError
+                return inputs.pop()
+
+            with mock.patch("urllib.request.urlopen", return_value=resp):
+                status = chat.chat("http://127.0.0.1:11434", "m", out, prompt_in, chat.Style(False), timeout=1)
+            self.assertEqual(status, 0)
+            self.assertIn("hi \nError: lost connection to Ollama at http://127.0.0.1:11434:", out.getvalue())
+
 POSIX = os.name == "posix"
 
 
