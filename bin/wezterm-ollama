@@ -678,8 +678,9 @@ print("\x01" if UNSAFE.search(model) is not None else model)
       if (c == "{") { depth++; continue }
       if (c == "}") { depth--; continue }
       if (c == "\"") {
-        if (depth == 1 && substr(src, i, 7) == "\"model\"") {
-          rest = substr(src, i + 7)
+        # JSON keys can spell any letter of "model" as a Unicode escape.
+        if (depth == 1 && match(substr(src, i), /^"(m|\\u006[dD])(o|\\u006[fF])(d|\\u0064)(e|\\u0065)(l|\\u006[cC])"/)) {
+          rest = substr(src, i + RLENGTH)
           if (match(rest, /^[[:space:]]*:[[:space:]]*"/) > 0) {
             val = substr(rest, RSTART + RLENGTH)
             out = ""
