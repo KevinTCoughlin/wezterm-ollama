@@ -398,7 +398,8 @@ if not isinstance(data, dict) or not isinstance(data.get("models"), list):
 seen = set()
 for m in data["models"]:
     if isinstance(m, dict):
-        name = m.get("name") or m.get("model")
+        raw_name = m.get("name")
+        name = raw_name if isinstance(raw_name, str) and raw_name else m.get("model")
         if (isinstance(name, str) and name and not name.startswith("-")
                 and UNSAFE.search(name) is None and name not in seen):
             seen.add(name)
@@ -468,7 +469,14 @@ for m in data["models"]:
         continue
       }
       if (c == "{") { depth++; continue }
-      if (c == "}") { depth--; continue }
+      if (c == "}") {
+        depth--
+        if (depth == 0) {
+          if (substr(s, i + 1) !~ /^[[:space:]]*$/) return 0
+          return pos
+        }
+        continue
+      }
       if (c == "\"") {
         if (depth == 1 && substr(s, i, 8) == "\"models\"") {
           rest = substr(s, i + 8)
@@ -481,7 +489,7 @@ for m in data["models"]:
         in_str = 1
       }
     }
-    return pos
+    return 0
   }
   function decode_str(rest,    out, j, ch, e, hex, bad, hi, lo) {
     out = ""; e = 0; bad = 0
@@ -597,7 +605,8 @@ seen = set()
 for m in data["models"]:
     if not isinstance(m, dict):
         continue
-    name = m.get("name") or m.get("model")
+    raw_name = m.get("name")
+    name = raw_name if isinstance(raw_name, str) and raw_name else m.get("model")
     if not isinstance(name, str) or not name or name.startswith("-") or UNSAFE.search(name) is not None or name in seen:
         continue
     seen.add(name)
@@ -677,7 +686,14 @@ for m in data["models"]:
         continue
       }
       if (c == "{") { depth++; continue }
-      if (c == "}") { depth--; continue }
+      if (c == "}") {
+        depth--
+        if (depth == 0) {
+          if (substr(s, i + 1) !~ /^[[:space:]]*$/) return 0
+          return pos
+        }
+        continue
+      }
       if (c == "\"") {
         if (depth == 1 && substr(s, i, 8) == "\"models\"") {
           rest = substr(s, i + 8)
@@ -690,7 +706,7 @@ for m in data["models"]:
         in_str = 1
       }
     }
-    return pos
+    return 0
   }
   function decode_str(rest,    out, j, ch, e, hex, bad, hi, lo) {
     out = ""; e = 0; bad = 0
