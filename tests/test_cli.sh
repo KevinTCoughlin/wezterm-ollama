@@ -367,7 +367,7 @@ for backend in jq python3 awk; do
 done
 
 # Leading-dash and control-char model names rejected before launching ollama
-for bad_model in "--insecure" "-h" $'bad\033[31mmodel' $'bad\tmodel'; do
+for bad_model in "--insecure" "-h" $'bad\033[31mmodel' $'bad\tmodel' $'bad\nmodel' $'bad\033]52;c;cHduZWQ=\007\nmodel'; do
   set +e
   err="$(run_cli chat --target inplace -- "$bad_model" 2>&1)"
   rc=$?
@@ -767,6 +767,37 @@ out="$(WEZTERM_OLLAMA_SESSIONS_DIR="$SESSIONS_DIR" MOCK_FZF_LINE=1 run_cli sessi
 assert_eq "$out" "safe" "sessions skips filenames with control characters or tabs"
 fzf_in="$(cat "$STATE_DIR/fzf.input")"
 assert_eq "$fzf_in" $'safe_2026-01-01\tsafe_2026-01-01' "only safe session filename reaches picker"
+
+# awk session parser enforces single closed root object and valid JSON escapes (matching jq/python3)
+rm -rf "${SESSIONS_DIR:?}"/*
+printf '{"other":1}{"model":"injected"}\n' > "$SESSIONS_DIR/fallback_2026-01-01.json"
+for backend in jq python3 awk; do
+  if [[ "$backend" != "awk" ]] && ! command -v "$backend" >/dev/null 2>&1; then
+    continue
+  fi
+  out="$(WEZTERM_OLLAMA_JSON_PARSER="$backend" WEZTERM_OLLAMA_SESSIONS_DIR="$SESSIONS_DIR" MOCK_FZF_LINE=1 run_cli sessions --print)"
+  assert_eq "$out" "fallback" "trailing JSON object ignored via $backend"
+done
+
+for invalid_json in '{"model":"truncated"' '{"model":"foo\xbar"' '{"model":"foo\u001"}'; do
+  printf '%s\n' "$invalid_json" > "$SESSIONS_DIR/fallback_2026-01-01.json"
+  for backend in jq python3 awk; do
+    if [[ "$backend" != "awk" ]] && ! command -v "$backend" >/dev/null 2>&1; then
+      continue
+    fi
+    out="$(WEZTERM_OLLAMA_JSON_PARSER="$backend" WEZTERM_OLLAMA_SESSIONS_DIR="$SESSIONS_DIR" MOCK_FZF_LINE=1 run_cli sessions --print)"
+    assert_eq "$out" "fallback" "invalid JSON ($invalid_json) ignored via $backend"
+  done
+done
+
+# Newline-containing session filenames do not leak split fragments into the picker
+rm -rf "${SESSIONS_DIR:?}"/*
+touch "$SESSIONS_DIR/"$'evil\nfake_2026-01-02.json'
+touch "$SESSIONS_DIR/safe_2026-01-01.json"
+out="$(WEZTERM_OLLAMA_SESSIONS_DIR="$SESSIONS_DIR" MOCK_FZF_LINE=1 run_cli sessions --print)"
+assert_eq "$out" "safe" "sessions ignores newline-split filename fragments"
+fzf_in="$(cat "$STATE_DIR/fzf.input")"
+assert_eq "$fzf_in" $'safe_2026-01-01\tsafe_2026-01-01' "newline-split filename fragments do not reach picker"
 
 # ---------------------------------------------------------------------------
 # 8. Shell integration smoke tests (POSIX sh, bash, zsh)
