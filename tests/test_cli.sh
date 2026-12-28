@@ -601,6 +601,49 @@ for backend in jq python3 awk; do
   assert_eq "$out" '[{"name":"live:latest","params":"","size":200}]' "duplicate models/name/parameter_size/size keys use last value in /api/tags via $backend"
 done
 
+# Non-string truthy name falls back to model across all parsers
+reset_state
+cat > "$STATE_DIR/ps.json" <<'EOF'
+{"models":[{"name":123,"model":"num:latest"},{"name":true,"model":"bool:latest"}]}
+EOF
+cat > "$STATE_DIR/tags.json" <<'EOF'
+{"models":[{"name":123,"model":"num:latest","size":10},{"name":true,"model":"bool:latest","size":20}]}
+EOF
+for backend in jq python3 awk; do
+  if [[ "$backend" != "awk" ]] && ! command -v "$backend" >/dev/null 2>&1; then
+    continue
+  fi
+  out="$(WEZTERM_OLLAMA_JSON_PARSER="$backend" WEZTERM_OLLAMA_CACHE_TTL=0 run_cli models --running)"
+  assert_eq "$out" $'num:latest\nbool:latest' "non-string name falls back to model in /api/ps via $backend"
+
+  out="$(WEZTERM_OLLAMA_JSON_PARSER="$backend" WEZTERM_OLLAMA_CACHE_TTL=0 run_cli models --json)"
+  assert_eq "$out" '[{"name":"num:latest","params":"","size":10},{"name":"bool:latest","params":"","size":20}]' "non-string name falls back to model in /api/tags via $backend"
+done
+
+# Trailing garbage, multiple root objects, and unclosed root objects are rejected across all parsers
+for bad_payload in \
+  '{"models":[{"name":"a"}]} GARBAGE' \
+  '{"models":[{"name":"a"}]}{"models":[{"name":"b"}]}' \
+  '{"models":[{"name":"a"}]'
+do
+  reset_state
+  printf '%s\n' "$bad_payload" > "$STATE_DIR/ps.json"
+  printf '%s\n' "$bad_payload" > "$STATE_DIR/tags.json"
+  for backend in jq python3 awk; do
+    if [[ "$backend" != "awk" ]] && ! command -v "$backend" >/dev/null 2>&1; then
+      continue
+    fi
+    out="$(WEZTERM_OLLAMA_JSON_PARSER="$backend" WEZTERM_OLLAMA_CACHE_TTL=0 run_cli status --format json)"
+    assert_contains "$out" '"status":"stopped"' "invalid root JSON rejected in /api/ps via $backend: $bad_payload"
+
+    set +e
+    WEZTERM_OLLAMA_JSON_PARSER="$backend" WEZTERM_OLLAMA_CACHE_TTL=0 run_cli models --json >/dev/null 2>&1
+    rc=$?
+    set -e
+    assert_exit "$rc" 1 "invalid root JSON rejected in /api/tags via $backend: $bad_payload"
+  done
+done
+
 # Legacy empty session file with underscores in model name preserves model prefix
 rm -rf "${SESSIONS_DIR:?}"/*
 touch "$SESSIONS_DIR/qwen_2.5_2026-01-05.json"
