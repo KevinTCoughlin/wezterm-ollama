@@ -348,6 +348,24 @@ for backend in jq python3 awk; do
   assert_eq "$out" "🦙 phi3" "status ignores hostile running models via $backend"
 done
 
+# Nested "models"/"name"/"size" keys, quoted "models" strings, and escaped leading-dash names
+cat > "$STATE_DIR/ps.json" <<'EOF'
+{"note":"\"models\":[{\"name\":\"in-string\"}]","meta":{"models":[{"name":"nested"}]},"models":[{"name":"\u002d-flag"},{"name":"right\u003alatest"}]}
+EOF
+cat > "$STATE_DIR/tags.json" <<'EOF'
+{"meta":{"models":[{"name":"nested"}]},"models":[{"details":{"name":"wrong","size":999,"meta":{"parameter_size":"99B"},"parameter_size":"7B"},"name":"\u002d-flag","size":123},{"details":{"name":"wrong","size":999,"meta":{"parameter_size":"99B"},"parameter_size":"7B"},"name":"right\u003alatest","size":1234}]}
+EOF
+for backend in jq python3 awk; do
+  if [[ "$backend" != "awk" ]] && ! command -v "$backend" >/dev/null 2>&1; then
+    continue
+  fi
+  out="$(WEZTERM_OLLAMA_JSON_PARSER="$backend" WEZTERM_OLLAMA_CACHE_TTL=0 run_cli models --running)"
+  assert_eq "$out" "right:latest" "nested models and escaped dash names handled via $backend"
+
+  out="$(WEZTERM_OLLAMA_JSON_PARSER="$backend" WEZTERM_OLLAMA_CACHE_TTL=0 run_cli models --json)"
+  assert_eq "$out" '[{"name":"right:latest","params":"7B","size":1234}]' "nested details/name/size and escaped ASCII handled via $backend"
+done
+
 # Leading-dash and control-char model names rejected before launching ollama
 for bad_model in "--insecure" "-h" $'bad\033[31mmodel' $'bad\tmodel'; do
   set +e
