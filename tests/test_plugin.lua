@@ -829,6 +829,11 @@ do
     { "fe80::1%eth0", "http://[fe80::1%eth0]:11434" },
     { "gpu-box:", "http://gpu-box:11434" },
     { "gpu-box/", "http://gpu-box:11434" },
+    { "gpu-box:0", "http://gpu-box:11434" },
+    { ":0", "http://127.0.0.1:11434" },
+    { "http://gpu-box:0", "http://gpu-box:80" },
+    { "https://gpu-box:00000", "https://gpu-box:443" },
+    { "http://localhost:00080", "http://localhost:80" },
     { "http://[::1]:8080/", "http://[::1]:8080" },
   }) do
     fake_env.OLLAMA_HOST = case[1]

@@ -251,8 +251,10 @@ local function host_from_env(value)
     host = "[" .. host .. "]" -- net.JoinHostPort
   end
   local port_number = port:match("^%d+$") and tonumber(port)
-  if not port_number or port_number > 65535 then
+  if not port_number or port_number < 1 or port_number > 65535 then
     port = default_port
+  else
+    port = tostring(port_number)
   end
   return scheme .. "://" .. host .. ":" .. port .. path
 end
