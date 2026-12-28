@@ -551,6 +551,56 @@ printf '%s\n' '{"m\u006fdel":"llama3.2:latest"}' > "$SESSIONS_DIR/fallback_2026-
 out="$(WEZTERM_OLLAMA_JSON_PARSER=awk WEZTERM_OLLAMA_SESSIONS_DIR="$SESSIONS_DIR" MOCK_FZF_LINE=1 run_cli sessions --print)"
 assert_eq "$out" "llama3.2:latest" "awk decodes escaped ASCII in the session model key"
 
+# Duplicate top-level JSON keys use last-key-wins semantics across all parsers
+printf '%s\n' '{"model":"first","model":"second"}' > "$SESSIONS_DIR/fallback_2026-01-05.json"
+for backend in jq python3 awk; do
+  if [[ "$backend" != "awk" ]] && ! command -v "$backend" >/dev/null 2>&1; then
+    continue
+  fi
+  out="$(WEZTERM_OLLAMA_JSON_PARSER="$backend" WEZTERM_OLLAMA_SESSIONS_DIR="$SESSIONS_DIR" MOCK_FZF_LINE=1 run_cli sessions --print)"
+  assert_eq "$out" "second" "duplicate session model key uses last value via $backend"
+done
+
+printf '%s\n' '{"model":"safe","m\u006fdel":"\u001b[31mevil"}' > "$SESSIONS_DIR/fallback_2026-01-05.json"
+for backend in jq python3 awk; do
+  if [[ "$backend" != "awk" ]] && ! command -v "$backend" >/dev/null 2>&1; then
+    continue
+  fi
+  set +e
+  err="$(WEZTERM_OLLAMA_JSON_PARSER="$backend" WEZTERM_OLLAMA_SESSIONS_DIR="$SESSIONS_DIR" MOCK_FZF_LINE=1 run_cli sessions --print 2>&1)"
+  rc=$?
+  set -e
+  assert_exit "$rc" 1 "duplicate session model key with unsafe last value rejected via $backend"
+  assert_contains "$err" "invalid model name" "duplicate unsafe session model reports invalid model name via $backend"
+done
+
+printf '%s\n' '{"model":"first","model":null}' > "$SESSIONS_DIR/fallback_2026-01-05.json"
+for backend in jq python3 awk; do
+  if [[ "$backend" != "awk" ]] && ! command -v "$backend" >/dev/null 2>&1; then
+    continue
+  fi
+  out="$(WEZTERM_OLLAMA_JSON_PARSER="$backend" WEZTERM_OLLAMA_SESSIONS_DIR="$SESSIONS_DIR" MOCK_FZF_LINE=1 run_cli sessions --print)"
+  assert_eq "$out" "fallback" "duplicate null session model key falls back to filename via $backend"
+done
+
+reset_state
+cat > "$STATE_DIR/ps.json" <<'EOF'
+{"models":[{"name":"stale"}],"models":[{"name":"ok:latest","name":"\u001b[31m"},{"name":"live:latest"}]}
+EOF
+cat > "$STATE_DIR/tags.json" <<'EOF'
+{"models":[{"name":"stale"}],"models":[{"name":"ok:latest","name":"\u001b[31m"},{"name":"live:latest","details":{"parameter_size":"7B","parameter_size":"\u001b[31m"},"size":100,"size":200}]}
+EOF
+for backend in jq python3 awk; do
+  if [[ "$backend" != "awk" ]] && ! command -v "$backend" >/dev/null 2>&1; then
+    continue
+  fi
+  out="$(WEZTERM_OLLAMA_JSON_PARSER="$backend" WEZTERM_OLLAMA_CACHE_TTL=0 run_cli models --running)"
+  assert_eq "$out" "live:latest" "duplicate models/name keys use last value in /api/ps via $backend"
+
+  out="$(WEZTERM_OLLAMA_JSON_PARSER="$backend" WEZTERM_OLLAMA_CACHE_TTL=0 run_cli models --json)"
+  assert_eq "$out" '[{"name":"live:latest","params":"","size":200}]' "duplicate models/name/parameter_size/size keys use last value in /api/tags via $backend"
+done
+
 # Legacy empty session file with underscores in model name preserves model prefix
 rm -rf "${SESSIONS_DIR:?}"/*
 touch "$SESSIONS_DIR/qwen_2.5_2026-01-05.json"
