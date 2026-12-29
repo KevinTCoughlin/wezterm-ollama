@@ -664,18 +664,26 @@ do
   done
 done
 
-# Non-finite overflow float sizes (e.g. 1e999) do not crash /api/tags parsing
+# Non-finite overflow float sizes (e.g. 1e999), scientific notation, and fractional sizes
 reset_state
 cat > "$STATE_DIR/tags.json" <<'EOF'
-{"models":[{"name":"huge:latest","size":1e999}]}
+{"models":[{"name":"huge:latest","size":1e999},{"name":"sci:latest","size":1e5},{"name":"frac:latest","size":1.5e3},{"name":"dec:latest","size":1.9},{"name":"neg:latest","size":-5},{"name":"dup:latest","size":100,"size":1e999}]}
 EOF
-for backend in jq python3; do
-  if ! command -v "$backend" >/dev/null 2>&1; then
+for backend in jq python3 awk; do
+  if [[ "$backend" != "awk" ]] && ! command -v "$backend" >/dev/null 2>&1; then
     continue
   fi
   out="$(WEZTERM_OLLAMA_JSON_PARSER="$backend" WEZTERM_OLLAMA_CACHE_TTL=0 run_cli models --json)"
-  assert_eq "$out" '[{"name":"huge:latest","params":"","size":0}]' "overflow float size falls back to 0 in /api/tags via $backend"
+  assert_eq "$out" '[{"name":"huge:latest","params":"","size":0},{"name":"sci:latest","params":"","size":100000},{"name":"frac:latest","params":"","size":1500},{"name":"dec:latest","params":"","size":1},{"name":"neg:latest","params":"","size":0},{"name":"dup:latest","params":"","size":0}]' "float/scientific/overflow sizes normalized in /api/tags via $backend"
 done
+
+# Malformed numeric size token with trailing junk falls back to 0 in awk parser
+reset_state
+cat > "$STATE_DIR/tags.json" <<'EOF'
+{"models":[{"name":"badnum:latest","size":123abc}]}
+EOF
+out="$(WEZTERM_OLLAMA_JSON_PARSER=awk WEZTERM_OLLAMA_CACHE_TTL=0 run_cli models --json)"
+assert_eq "$out" '[{"name":"badnum:latest","params":"","size":0}]' "malformed numeric size token falls back to 0 via awk"
 
 # Legacy empty session file with underscores in model name preserves model prefix
 rm -rf "${SESSIONS_DIR:?}"/*
