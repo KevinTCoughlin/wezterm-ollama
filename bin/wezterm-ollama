@@ -148,11 +148,10 @@ set_normalized_host() {
   else
     # Match Ollama CLI convention (envconfig.Host): default scheme http,
     # default host 127.0.0.1, default port 11434, bracketed IPv6.
-    local hostport="$raw"
-    local path=""
-    if [[ "$raw" == */* ]]; then
-      hostport="${raw%%/*}"
-      path="/${raw#*/}"
+    local hostport="${raw%%[/?#]*}"
+    local suffix="${raw#"$hostport"}"
+    if [[ -z "$hostport" ]]; then
+      die "OLLAMA_HOST must include a hostname"
     fi
     if [[ -n "$hostport" ]]; then
       local host="" port=""
@@ -184,7 +183,7 @@ set_normalized_host() {
         hostport="${hostport}:11434"
       fi
     fi
-    raw="http://${hostport}${path}"
+    raw="http://${hostport}${suffix}"
   fi
 
   local after_scheme="${raw#*://}"

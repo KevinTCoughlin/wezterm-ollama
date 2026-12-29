@@ -776,6 +776,9 @@ for pair in \
   "http://[::1]:0|http://[::1]:80" \
   "http://user:pass@gpu-box:00080/base|http://user:pass@gpu-box:80/base" \
   "http://gpu-box:00080?v=1|http://gpu-box:80?v=1" \
+  "gpu-box?v=1|http://gpu-box:11434?v=1" \
+  "gpu-box:00080?v=1|http://gpu-box:80?v=1" \
+  "gpu-box:11434#frag|http://gpu-box:11434#frag" \
   "http://gpu-box:99999|http://gpu-box:80" \
   "http://gpu-box|http://gpu-box"
 do
@@ -798,7 +801,7 @@ curl_count="$(wc -l < "$STATE_DIR/curl.calls" | tr -d ' ')"
 assert_eq "$curl_count" "1" "leading-zero and canonical port share cache key"
 
 # Host URLs with empty authority before query/fragment or after userinfo are rejected
-for bad_host in "http://?foo=bar" "http://#frag" "http://user@/path"; do
+for bad_host in "http://?foo=bar" "http://#frag" "http://user@/path" "?foo=bar" "#frag"; do
   set +e
   err="$(OLLAMA_HOST="$bad_host" run_cli status 2>&1)"
   rc=$?
