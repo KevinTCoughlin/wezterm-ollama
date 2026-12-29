@@ -861,6 +861,10 @@ do
     { "https://gpu-box:00000", "https://gpu-box:443" },
     { "http://localhost:00080", "http://localhost:80" },
     { "http://[::1]:8080/", "http://[::1]:8080" },
+    { "http://user:pass@gpu-box:8080/base", "http://user:pass@gpu-box:8080/base" },
+    { "http://user:pass@[::1]:8080/base", "http://user:pass@[::1]:8080/base" },
+    { "http://gpu-box:00080?v=1", "http://gpu-box:80?v=1" },
+    { "http://gpu-box:8080#frag", "http://gpu-box:8080#frag" },
   }) do
     fake_env.OLLAMA_HOST = case[1]
     local chat = dofile("plugin/init.lua").create_quick_chat_action({ default_model = "gemma:2b" })

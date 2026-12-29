@@ -225,7 +225,13 @@ local function host_from_env(value)
     default_port = "443"
   end
 
-  local hostport, path = rest:match("^([^/]*)(.*)$")
+  local authority, suffix = rest:match("^([^/?#]*)(.*)$")
+  local userinfo, hostport = "", authority
+  local at_pos = authority:match("^.*()@")
+  if at_pos then
+    userinfo = authority:sub(1, at_pos)
+    hostport = authority:sub(at_pos + 1)
+  end
   -- net.SplitHostPort: "[v6]:port" or "host:port" with exactly one colon.
   local host, port
   if hostport:sub(1, 1) == "[" then
@@ -256,7 +262,7 @@ local function host_from_env(value)
   else
     port = tostring(port_number)
   end
-  return scheme .. "://" .. host .. ":" .. port .. path
+  return scheme .. "://" .. userinfo .. host .. ":" .. port .. suffix
 end
 
 -- Precedence, highest first: the options passed to the call, the options
