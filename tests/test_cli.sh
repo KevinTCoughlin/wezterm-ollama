@@ -685,6 +685,30 @@ EOF
 out="$(WEZTERM_OLLAMA_JSON_PARSER=awk WEZTERM_OLLAMA_CACHE_TTL=0 run_cli models --json)"
 assert_eq "$out" '[{"name":"badnum:latest","params":"","size":0}]' "malformed numeric size token falls back to 0 via awk"
 
+# Invalid JSON escapes and truncated \u escapes rejected across all parsers
+for bad_esc_payload in \
+  '{"models":[{"name":"ok:1"},{"name":"bad\x1b"}]}' \
+  '{"models":[{"name":"foo\u001"}]}' \
+  '{"models":[{"name":"ok:1","details":{"parameter_size":"7\xB"}}]}'
+do
+  reset_state
+  printf '%s\n' "$bad_esc_payload" > "$STATE_DIR/ps.json"
+  printf '%s\n' "$bad_esc_payload" > "$STATE_DIR/tags.json"
+  for backend in jq python3 awk; do
+    if [[ "$backend" != "awk" ]] && ! command -v "$backend" >/dev/null 2>&1; then
+      continue
+    fi
+    out="$(WEZTERM_OLLAMA_JSON_PARSER="$backend" WEZTERM_OLLAMA_CACHE_TTL=0 run_cli status --format json)"
+    assert_contains "$out" '"status":"stopped"' "invalid JSON escape rejected in /api/ps via $backend: $bad_esc_payload"
+
+    set +e
+    WEZTERM_OLLAMA_JSON_PARSER="$backend" WEZTERM_OLLAMA_CACHE_TTL=0 run_cli models --json >/dev/null 2>&1
+    rc=$?
+    set -e
+    assert_exit "$rc" 1 "invalid JSON escape rejected in /api/tags via $backend: $bad_esc_payload"
+  done
+done
+
 # Legacy empty session file with underscores in model name preserves model prefix
 rm -rf "${SESSIONS_DIR:?}"/*
 touch "$SESSIONS_DIR/qwen_2.5_2026-01-05.json"
