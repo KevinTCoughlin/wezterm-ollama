@@ -644,6 +644,39 @@ do
   done
 done
 
+# Nested arrays inside "models" are ignored without ending parsing early
+for nested_payload in \
+  '{"models":[[{"name":"nested"}],{"name":"real:latest","size":10}]}' \
+  '{"models":[[],{"name":"real:latest","size":10}]}'
+do
+  reset_state
+  printf '%s\n' "$nested_payload" > "$STATE_DIR/ps.json"
+  printf '%s\n' "$nested_payload" > "$STATE_DIR/tags.json"
+  for backend in jq python3 awk; do
+    if [[ "$backend" != "awk" ]] && ! command -v "$backend" >/dev/null 2>&1; then
+      continue
+    fi
+    out="$(WEZTERM_OLLAMA_JSON_PARSER="$backend" WEZTERM_OLLAMA_CACHE_TTL=0 run_cli models --running)"
+    assert_eq "$out" "real:latest" "nested array ignored in /api/ps via $backend: $nested_payload"
+
+    out="$(WEZTERM_OLLAMA_JSON_PARSER="$backend" WEZTERM_OLLAMA_CACHE_TTL=0 run_cli models --json)"
+    assert_eq "$out" '[{"name":"real:latest","params":"","size":10}]' "nested array ignored in /api/tags via $backend: $nested_payload"
+  done
+done
+
+# Non-finite overflow float sizes (e.g. 1e999) do not crash /api/tags parsing
+reset_state
+cat > "$STATE_DIR/tags.json" <<'EOF'
+{"models":[{"name":"huge:latest","size":1e999}]}
+EOF
+for backend in jq python3; do
+  if ! command -v "$backend" >/dev/null 2>&1; then
+    continue
+  fi
+  out="$(WEZTERM_OLLAMA_JSON_PARSER="$backend" WEZTERM_OLLAMA_CACHE_TTL=0 run_cli models --json)"
+  assert_eq "$out" '[{"name":"huge:latest","params":"","size":0}]' "overflow float size falls back to 0 in /api/tags via $backend"
+done
+
 # Legacy empty session file with underscores in model name preserves model prefix
 rm -rf "${SESSIONS_DIR:?}"/*
 touch "$SESSIONS_DIR/qwen_2.5_2026-01-05.json"
