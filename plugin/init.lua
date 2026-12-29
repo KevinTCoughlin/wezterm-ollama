@@ -387,6 +387,13 @@ local function request_json(opts, path, timeout_seconds)
   return safe_json_parse(output)
 end
 
+local function extract_model_name(model)
+  if type(model.name) == "string" and model.name ~= "" then
+    return model.name
+  end
+  return model.model
+end
+
 local function parse_model_info(response)
   if type(response.models) ~= "table" then
     return nil
@@ -396,7 +403,7 @@ local function parse_model_info(response)
   local seen = {}
   for _, model in ipairs(response.models) do
     if type(model) == "table" then
-      local name = model.name or model.model
+      local name = extract_model_name(model)
       if valid_model_name(name) and not seen[name] then
         seen[name] = true
         local details = type(model.details) == "table" and model.details or {}
@@ -421,7 +428,7 @@ local function parse_running_models(response)
   local seen = {}
   for _, model in ipairs(response.models) do
     if type(model) == "table" then
-      local name = model.name or model.model
+      local name = extract_model_name(model)
       if valid_model_name(name) and not seen[name] then
         seen[name] = true
         table.insert(models, name)

@@ -52,6 +52,15 @@ function wezterm.json_parse(value)
     return { models = { { name = value:sub(#"running:" + 1) } } }
   elseif value == "dash-names" then
     return { models = { { name = "--insecure" }, { name = "", model = "-h" }, { name = "qwen3:8b" } } }
+  elseif value == "name-fallback" then
+    return {
+      models = {
+        { name = "", model = "empty-name:1b" },
+        { name = 123, model = "num-name:2b" },
+        { name = true, model = "bool-name:3b" },
+        { name = "\27[31mevil", model = "must-not-fallback:4b" },
+      },
+    }
   elseif value == "wrong-shape" then
     return { message = "not an Ollama model response" }
   elseif value == "several" then
@@ -817,6 +826,23 @@ do
   enqueue(true, "dash-names", "")
   assert_equal(#plugin.fetch_models(opts), 1, "models are fetched again after the clock steps back")
   os.time = real_time -- luacheck: ignore
+end
+
+-- Empty or non-string model.name falls back to model.model, matching the CLI
+-- parsers; unsafe non-empty strings are still dropped without falling back.
+do
+  enqueue(true, "name-fallback", "")
+  local fallback_models = plugin.fetch_models({ host = "http://127.0.5.1:11434", cache_ttl = 0 })
+  assert_equal(#fallback_models, 3, "fallback model count")
+  assert_equal(fallback_models[1].name, "empty-name:1b", "empty string name falls back to model")
+  assert_equal(fallback_models[2].name, "num-name:2b", "numeric name falls back to model")
+  assert_equal(fallback_models[3].name, "bool-name:3b", "boolean name falls back to model")
+
+  enqueue(true, "name-fallback", "")
+  local st, first, others = plugin.check_status({ host = "http://127.0.5.1:11434", update_interval = 0 })
+  assert_equal(st, "running", "fallback running status")
+  assert_equal(first, "empty-name:1b", "empty string running name falls back to model")
+  assert_equal(others, 2, "remaining fallback running models counted, unsafe name skipped")
 end
 
 -- OLLAMA_HOST with stray brackets, as the CLI reads it.
