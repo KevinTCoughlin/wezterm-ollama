@@ -838,7 +838,7 @@ for m in data["models"]:
     }
     return result
   }
-  function extract_top_num(s, key,    slen, i, c, depth, in_str, esc, kpat, klen, rest, result) {
+  function extract_top_num(s, key,    slen, i, c, depth, in_str, esc, kpat, klen, rest, num, after, val, result) {
     slen = length(s)
     kpat = "\"" key "\""
     klen = length(kpat)
@@ -856,10 +856,24 @@ for m in data["models"]:
       if (c == "\"") {
         if (depth == 1 && substr(s, i, klen) == kpat) {
           rest = substr(s, i + klen)
-          if (match(rest, /^[[:space:]]*:[[:space:]]*[0-9]+/) > 0) {
-            rest = substr(rest, RSTART, RLENGTH)
-            sub(/.*:[[:space:]]*/, "", rest)
-            result = rest
+          if (match(rest, /^[[:space:]]*:[[:space:]]*-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?/) > 0) {
+            num = substr(rest, RSTART, RLENGTH)
+            after = substr(rest, RSTART + RLENGTH)
+            sub(/.*:[[:space:]]*/, "", num)
+            if (after ~ /^[[:space:]]*[,}]/ && substr(num, 1, 1) != "-") {
+              if (num ~ /^[0-9]+$/) {
+                result = num
+              } else {
+                val = num + 0
+                if (val == val && val >= 0 && (val == 0 || val / 2 < val)) {
+                  result = sprintf("%.0f", int(val))
+                } else {
+                  result = ""
+                }
+              }
+            } else {
+              result = ""
+            }
           } else if (match(rest, /^[[:space:]]*:/) > 0) {
             result = ""
           }
