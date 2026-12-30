@@ -306,8 +306,12 @@ end
 local invalid_options = {
   { "not a table", "options must be a table" },
   { { cache_ttl = -1 }, "cache_ttl must be a non%-negative number" },
+  { { cache_ttl = 0 / 0 }, "cache_ttl must be a non%-negative number" },
+  { { cache_ttl = math.huge }, "cache_ttl must be a non%-negative number" },
   { { cache_ttl = "30" }, "cache_ttl must be a non%-negative number" },
   { { update_interval = -5 }, "update_interval must be a non%-negative number" },
+  { { update_interval = 0 / 0 }, "update_interval must be a non%-negative number" },
+  { { update_interval = math.huge }, "update_interval must be a non%-negative number" },
   { { keys = "i" }, "keys and colors must be tables" },
   { { colors = false }, "keys and colors must be tables" },
   { { ollama_path = "" }, "ollama_path must be a non%-empty string" },

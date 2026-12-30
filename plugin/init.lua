@@ -321,10 +321,12 @@ local function resolve_opts(user_opts, base)
   if type(opts.python_path) ~= "string" or opts.python_path == "" then
     error("wezterm-ollama: python_path must be a non-empty string")
   end
-  if type(opts.cache_ttl) ~= "number" or opts.cache_ttl < 0 then
+  if type(opts.cache_ttl) ~= "number" or opts.cache_ttl ~= opts.cache_ttl
+      or opts.cache_ttl < 0 or opts.cache_ttl == math.huge then
     error("wezterm-ollama: cache_ttl must be a non-negative number")
   end
-  if type(opts.update_interval) ~= "number" or opts.update_interval < 0 then
+  if type(opts.update_interval) ~= "number" or opts.update_interval ~= opts.update_interval
+      or opts.update_interval < 0 or opts.update_interval == math.huge then
     error("wezterm-ollama: update_interval must be a non-negative number")
   end
   if type(opts.keys) ~= "table" or type(opts.colors) ~= "table" then
