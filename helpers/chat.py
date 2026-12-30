@@ -777,7 +777,8 @@ def normalize_host(raw):
         host = "[" + host + "]"
 
     if port:
-        port_num = int(port) if re.match(r"\A[0-9]+\Z", port) else 0
+        trimmed = port.lstrip("0") if re.match(r"\A[0-9]+\Z", port) else ""
+        port_num = int(trimmed) if 0 < len(trimmed) <= 5 else 0
         port = str(port_num) if 1 <= port_num <= 65535 else default_port
     elif not explicit_scheme:
         port = default_port
