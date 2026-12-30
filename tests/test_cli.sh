@@ -902,6 +902,11 @@ for pair in \
   "HTTP://gpu-box:11434|http://gpu-box:11434" \
   "HTTPS://ollama.example.com|https://ollama.example.com" \
   "http://::1|http://[::1]" \
+  "http://[::1|http://[::1]" \
+  "http://::1]|http://[::1]" \
+  "http://[[::1|http://[::1]" \
+  "[[::1|http://[::1]:11434" \
+  "https://user:pass@[2001:db8::1|https://user:pass@[2001:db8::1]" \
   "https://2001:db8::1/base|https://[2001:db8::1]/base" \
   "127.0.0.1:11434?v=1|http://127.0.0.1:11434?v=1" \
   "127.0.0.1:11434#frag|http://127.0.0.1:11434#frag" \

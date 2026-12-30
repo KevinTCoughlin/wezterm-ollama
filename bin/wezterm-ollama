@@ -134,7 +134,9 @@ set_normalized_host() {
         hostport="${host}:${NORMALIZED_PORT}"
       fi
     elif [[ "$hostport" == *:*:* ]]; then
-      hostport="[${hostport}]" # Bracket unbracketed IPv6 literal so curl accepts it
+      local host="${hostport#"${hostport%%[![]*}"}"
+      host="${host%"${host##*[!]]}"}"
+      hostport="[${host}]" # Bracket unbracketed IPv6 literal so curl accepts it
     elif [[ "$hostport" == *:* ]]; then
       local host="${hostport%%:*}"
       local port="${hostport#*:}"
@@ -173,8 +175,8 @@ set_normalized_host() {
         set_normalized_port "${hostport#:}" "11434"
         hostport="127.0.0.1:${NORMALIZED_PORT}"
       elif [[ "$hostport" == *:*:* ]]; then
-        host="${hostport#[}"
-        host="${host%]}"
+        host="${hostport#"${hostport%%[![]*}"}"
+        host="${host%"${host##*[!]]}"}"
         hostport="[${host}]:11434"
       elif [[ "$hostport" == *:* ]]; then
         host="${hostport%%:*}"
