@@ -101,7 +101,7 @@ set_normalized_host() {
     die "OLLAMA_HOST must not contain control characters"
   fi
 
-  if [[ "$raw" == *"://"* ]]; then
+  if [[ "$raw" =~ ^[A-Za-z][A-Za-z0-9+.-]*:// ]]; then
     local scheme="${raw%%://*}"
     local default_port=""
     case "$scheme" in
@@ -129,7 +129,8 @@ set_normalized_host() {
     if [[ "$hostport" == \[*\]* ]]; then
       if [[ "$hostport" == *\]:* ]]; then
         local host="${hostport%%]:*}"
-        host="${host#[}"
+        while [[ "$host" == \[* ]]; do host="${host#[}"; done
+        while [[ "$host" == *\] ]]; do host="${host%]}"; done
         if [[ -z "$host" ]]; then
           host="127.0.0.1"
         fi
@@ -140,6 +141,11 @@ set_normalized_host() {
         else
           hostport="${host}:${NORMALIZED_PORT}"
         fi
+      elif [[ "$hostport" == *:* && "$hostport" == *\] ]]; then
+        local host="$hostport"
+        while [[ "$host" == \[* ]]; do host="${host#[}"; done
+        while [[ "$host" == *\] ]]; do host="${host%]}"; done
+        hostport="[${host}]"
       fi
     elif [[ "$hostport" == *:*:* ]]; then
       local host="$hostport"
@@ -174,7 +180,8 @@ set_normalized_host() {
       if [[ "$hostport" == \[*\]* ]]; then
         if [[ "$hostport" == *\]:* ]]; then
           host="${hostport%%]:*}"
-          host="${host#[}"
+          while [[ "$host" == \[* ]]; do host="${host#[}"; done
+          while [[ "$host" == *\] ]]; do host="${host%]}"; done
           if [[ -z "$host" ]]; then
             host="127.0.0.1"
           fi
@@ -185,6 +192,11 @@ set_normalized_host() {
           else
             hostport="${host}:${NORMALIZED_PORT}"
           fi
+        elif [[ "$hostport" == *:* && "$hostport" == *\] ]]; then
+          host="$hostport"
+          while [[ "$host" == \[* ]]; do host="${host#[}"; done
+          while [[ "$host" == *\] ]]; do host="${host%]}"; done
+          hostport="[${host}]:11434"
         else
           hostport="${hostport}:11434"
         fi
