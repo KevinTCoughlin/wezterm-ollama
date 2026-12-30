@@ -896,7 +896,7 @@ for backend in jq python3 awk; do
   assert_eq "$out" "fallback" "trailing JSON object ignored via $backend"
 done
 
-for invalid_json in '{"model":"truncated"' '{"model":"foo\xbar"' '{"model":"foo\u001"}'; do
+for invalid_json in '{"model":"truncated"' '{"model":"foo\xbar"' '{"model":"foo\u001"' '{"model":"ok","other":"bad\x1b"}' '{"model":"ok","other":"bad\u001"}'; do
   printf '%s\n' "$invalid_json" > "$SESSIONS_DIR/fallback_2026-01-01.json"
   for backend in jq python3 awk; do
     if [[ "$backend" != "awk" ]] && ! command -v "$backend" >/dev/null 2>&1; then
@@ -905,6 +905,15 @@ for invalid_json in '{"model":"truncated"' '{"model":"foo\xbar"' '{"model":"foo\
     out="$(WEZTERM_OLLAMA_JSON_PARSER="$backend" WEZTERM_OLLAMA_SESSIONS_DIR="$SESSIONS_DIR" MOCK_FZF_LINE=1 run_cli sessions --print)"
     assert_eq "$out" "fallback" "invalid JSON ($invalid_json) ignored via $backend"
   done
+done
+
+printf '%s\n' '{"model":"ok","other":"a\\b\n\t\r\b\f\/\"c\u0041"}' > "$SESSIONS_DIR/fallback_2026-01-01.json"
+for backend in jq python3 awk; do
+  if [[ "$backend" != "awk" ]] && ! command -v "$backend" >/dev/null 2>&1; then
+    continue
+  fi
+  out="$(WEZTERM_OLLAMA_JSON_PARSER="$backend" WEZTERM_OLLAMA_SESSIONS_DIR="$SESSIONS_DIR" MOCK_FZF_LINE=1 run_cli sessions --print)"
+  assert_eq "$out" "ok" "valid escapes in sibling session field accepted via $backend"
 done
 
 # Newline-containing session filenames do not leak split fragments into the picker
