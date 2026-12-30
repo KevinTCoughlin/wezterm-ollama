@@ -601,6 +601,25 @@ for backend in jq python3 awk; do
   assert_eq "$out" '[{"name":"live:latest","params":"","size":200}]' "duplicate models/name/parameter_size/size keys use last value in /api/tags via $backend"
 done
 
+# Unicode-escaped JSON keys are recognized with last-key-wins semantics across all parsers
+reset_state
+cat > "$STATE_DIR/ps.json" <<'EOF'
+{"models":[{"name":"stale"}],"m\u006fdels":[{"name":"safe:latest","n\u0061me":"\u001b[31m"},{"n\u0061me":"esc:latest"},{"name":"","mod\u0065l":"fallback:latest"}]}
+EOF
+cat > "$STATE_DIR/tags.json" <<'EOF'
+{"models":[{"name":"stale"}],"m\u006fdels":[{"name":"safe:latest","n\u0061me":"\u001b[31m"},{"n\u0061me":"esc:latest","d\u0065tails":{"parameter_size":"7B","parameter_siz\u0065":"\u001b[31m"},"size":100,"s\u0069ze":200},{"name":"","mod\u0065l":"fallback:latest","d\u0065tails":{"parameter_siz\u0065":"3B"},"siz\u0065":99}]}
+EOF
+for backend in jq python3 awk; do
+  if [[ "$backend" != "awk" ]] && ! command -v "$backend" >/dev/null 2>&1; then
+    continue
+  fi
+  out="$(WEZTERM_OLLAMA_JSON_PARSER="$backend" WEZTERM_OLLAMA_CACHE_TTL=0 run_cli models --running)"
+  assert_eq "$out" $'esc:latest\nfallback:latest' "escaped keys and duplicate unsafe overrides handled in /api/ps via $backend"
+
+  out="$(WEZTERM_OLLAMA_JSON_PARSER="$backend" WEZTERM_OLLAMA_CACHE_TTL=0 run_cli models --json)"
+  assert_eq "$out" '[{"name":"esc:latest","params":"","size":200},{"name":"fallback:latest","params":"3B","size":99}]' "escaped keys and duplicate overrides handled in /api/tags via $backend"
+done
+
 # Non-string truthy name falls back to model across all parsers
 reset_state
 cat > "$STATE_DIR/ps.json" <<'EOF'
