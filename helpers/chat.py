@@ -752,6 +752,10 @@ def normalize_host(raw):
         m = re.match(r"^\[([^\[\]]*)\]:([^\[\]]*)$", hostport)
         if m:
             host, port = m.group(1), m.group(2)
+        else:
+            m = re.match(r"^\[([^\[\]]*:[^\[\]]*)\]$", hostport)
+            if m:
+                host, port = m.group(1), ""
     else:
         m = re.match(r"^([^:\[\]]*):([^:\[\]]*)$", hostport)
         if m:
@@ -773,7 +777,7 @@ def normalize_host(raw):
         host = "[" + host + "]"
 
     if port:
-        port_num = int(port) if port.isdigit() else 0
+        port_num = int(port) if re.match(r"\A[0-9]+\Z", port) else 0
         port = str(port_num) if 1 <= port_num <= 65535 else default_port
     elif not explicit_scheme:
         port = default_port
