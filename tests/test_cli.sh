@@ -705,13 +705,21 @@ for backend in jq python3 awk; do
   assert_eq "$out" '[{"name":"huge:latest","params":"","size":0},{"name":"sci:latest","params":"","size":100000},{"name":"frac:latest","params":"","size":1500},{"name":"dec:latest","params":"","size":1},{"name":"neg:latest","params":"","size":0},{"name":"dup:latest","params":"","size":0}]' "float/scientific/overflow sizes normalized in /api/tags via $backend"
 done
 
-# Malformed numeric size token with trailing junk falls back to 0 in awk parser
+# Malformed numeric size token with trailing junk is rejected across all parsers
 reset_state
 cat > "$STATE_DIR/tags.json" <<'EOF'
 {"models":[{"name":"badnum:latest","size":123abc}]}
 EOF
-out="$(WEZTERM_OLLAMA_JSON_PARSER=awk WEZTERM_OLLAMA_CACHE_TTL=0 run_cli models --json)"
-assert_eq "$out" '[{"name":"badnum:latest","params":"","size":0}]' "malformed numeric size token falls back to 0 via awk"
+for backend in jq python3 awk; do
+  if [[ "$backend" != "awk" ]] && ! command -v "$backend" >/dev/null 2>&1; then
+    continue
+  fi
+  set +e
+  WEZTERM_OLLAMA_JSON_PARSER="$backend" WEZTERM_OLLAMA_CACHE_TTL=0 run_cli models --json >/dev/null 2>&1
+  rc=$?
+  set -e
+  assert_exit "$rc" 1 "malformed numeric size token rejected via $backend"
+done
 
 # Invalid JSON escapes and truncated \u escapes rejected across all parsers
 for bad_esc_payload in \
@@ -768,7 +776,16 @@ for bad_struct_payload in \
   '{"models":[{"name":"a"},{"name":"b"}],}' \
   '{"models":[{"name":"a"},]}' \
   '{"models":[{"name":"a"}] extra}' \
-  '{"models":[{"name":"ok"},\]}'
+  '{"models":[{"name":"ok"},\]}' \
+  '{"models":[{"name":"a"}],"x":truex}' \
+  '{"models":[{"name":"a"}],"x":fals}' \
+  '{"models":[{"name":"a"}],"x":nul}' \
+  '{"models":[{"name":"a"}],"x":}' \
+  '{"models":[,{"name":"a"}]}' \
+  '{"models":[{"name":"a"}],"x"::1}' \
+  '{"models":[{"name":"a"}],"x":{"a"}}' \
+  '{"models":[{"name":"a"}],"x":[1,,2]}' \
+  '{"models":[{"name":"a"}],"x":1e}'
 do
   reset_state
   printf '%s\n' "$bad_struct_payload" > "$STATE_DIR/ps.json"
@@ -979,7 +996,14 @@ for invalid_json in \
   '{"model":"ok","x":[1]]}' \
   '{"model":"ok","x":[1],}' \
   '{"model":"ok","x":\u0061}' \
-  '{"model":"ok","x":[] extra}'
+  '{"model":"ok","x":[] extra}' \
+  '{"model":"ok","x":truex}' \
+  '{"model":"ok","x":}' \
+  '{"model":"ok","x":[1,,2]}' \
+  '{"model":"ok","x":{"a"}}' \
+  '{"model":"ok","x"::1}' \
+  '{"model":"ok","x":"model":"bad"}' \
+  '{"model":"ok","x":1e}'
 do
   printf '%s\n' "$invalid_json" > "$SESSIONS_DIR/fallback_2026-01-01.json"
   for backend in jq python3 awk; do
