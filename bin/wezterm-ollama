@@ -105,8 +105,8 @@ set_normalized_host() {
     local scheme="${raw%%://*}"
     local default_port=""
     case "$scheme" in
-      http) default_port="80" ;;
-      https) default_port="443" ;;
+      [Hh][Tt][Tt][Pp]) scheme="http"; default_port="80" ;;
+      [Hh][Tt][Tt][Pp][Ss]) scheme="https"; default_port="443" ;;
       *)
         die "OLLAMA_HOST must use http:// or https://"
         ;;
@@ -134,7 +134,7 @@ set_normalized_host() {
         hostport="${host}:${NORMALIZED_PORT}"
       fi
     elif [[ "$hostport" == *:*:* ]]; then
-      : # Unbracketed IPv6 literal without port; leave as-is
+      hostport="[${hostport}]" # Bracket unbracketed IPv6 literal so curl accepts it
     elif [[ "$hostport" == *:* ]]; then
       local host="${hostport%%:*}"
       local port="${hostport#*:}"
@@ -148,12 +148,8 @@ set_normalized_host() {
   else
     # Match Ollama CLI convention (envconfig.Host): default scheme http,
     # default host 127.0.0.1, default port 11434, bracketed IPv6.
-    local hostport="$raw"
-    local path=""
-    if [[ "$raw" == */* ]]; then
-      hostport="${raw%%/*}"
-      path="/${raw#*/}"
-    fi
+    local hostport="${raw%%[/?#]*}"
+    local path="${raw#"$hostport"}"
     if [[ -n "$hostport" ]]; then
       local host="" port=""
       if [[ "$hostport" == \[*\]* ]]; then
@@ -188,7 +184,7 @@ set_normalized_host() {
   fi
 
   local after_scheme="${raw#*://}"
-  if [[ -z "$after_scheme" || "$after_scheme" == /* ]]; then
+  if [[ -z "$after_scheme" || "$after_scheme" == /* || "$after_scheme" == \?* || "$after_scheme" == \#* ]]; then
     die "OLLAMA_HOST must include a hostname"
   fi
 

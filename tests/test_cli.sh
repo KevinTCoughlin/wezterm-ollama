@@ -898,7 +898,14 @@ for pair in \
   "http://user:pass@gpu-box:00080/base|http://user:pass@gpu-box:80/base" \
   "http://gpu-box:00080?v=1|http://gpu-box:80?v=1" \
   "http://gpu-box:99999|http://gpu-box:80" \
-  "http://gpu-box|http://gpu-box"
+  "http://gpu-box|http://gpu-box" \
+  "HTTP://gpu-box:11434|http://gpu-box:11434" \
+  "HTTPS://ollama.example.com|https://ollama.example.com" \
+  "http://::1|http://[::1]" \
+  "https://2001:db8::1/base|https://[2001:db8::1]/base" \
+  "127.0.0.1:11434?v=1|http://127.0.0.1:11434?v=1" \
+  "127.0.0.1:11434#frag|http://127.0.0.1:11434#frag" \
+  "gpu-box?v=1|http://gpu-box:11434?v=1"
 do
   raw_host="${pair%%|*}"
   expected_host="${pair#*|}"
@@ -919,7 +926,7 @@ curl_count="$(wc -l < "$STATE_DIR/curl.calls" | tr -d ' ')"
 assert_eq "$curl_count" "1" "leading-zero and canonical port share cache key"
 
 # Host URLs with empty authority before query/fragment or after userinfo are rejected
-for bad_host in "http://?foo=bar" "http://#frag" "http://user@/path"; do
+for bad_host in "http://?foo=bar" "http://#frag" "http://user@/path" "?foo=bar" "#frag"; do
   set +e
   err="$(OLLAMA_HOST="$bad_host" run_cli status 2>&1)"
   rc=$?
