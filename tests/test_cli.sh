@@ -167,6 +167,20 @@ rc=$?
 set -e
 assert_exit "$rc" 1 "non-numeric TTL rejected"
 
+# Overflowing TTL values must be rejected instead of wrapping around 64-bit bash arithmetic
+for bad_ttl in "9223372036854775808" "18446744073709551615" "18446744073709551626" "99999999999999999999999"; do
+  set +e
+  err="$(WEZTERM_OLLAMA_CACHE_TTL="$bad_ttl" run_cli status 2>&1)"
+  rc=$?
+  set -e
+  assert_exit "$rc" 1 "overflowing TTL rejected: $bad_ttl"
+  assert_contains "$err" "within 64-bit range" "overflowing TTL error message: $bad_ttl"
+done
+
+# Zero-padded valid TTL values remain accepted
+out="$(WEZTERM_OLLAMA_CACHE_TTL="000000000000000000000000" run_cli status --format plain 2>&1)"
+assert_contains "$out" "🦙" "zero-padded zero TTL accepted"
+
 set +e
 err="$(run_cli unknown-cmd 2>&1)"
 rc=$?
@@ -210,6 +224,22 @@ out="$(run_cli status --format starship --refresh)"
 assert_eq "$out" "🦙 llama3.2" "refresh still outputs running model"
 curl_count="$(wc -l < "$STATE_DIR/curl.calls" | tr -d ' ')"
 assert_eq "$curl_count" "2" "--refresh bypassed cache"
+
+# Overflowing cache timestamps must miss cache instead of wrapping around 64-bit bash arithmetic
+if command -v python3 >/dev/null 2>&1; then
+  cat > "$STATE_DIR/tags.json" <<'EOF'
+{"models":[{"name":"fresh:1","size":1024,"details":{"parameter_size":"1B"}}]}
+EOF
+  now_ts="$(date +%s)"
+  wrap_ts="$(python3 -c 'import sys; print((1 << 64) + int(sys.argv[1]) - 1)' "$now_ts")"
+  mkdir -p "$CACHE_HOME/wezterm-ollama"
+  printf '%s\nrunning\nstale:1\n' "$wrap_ts" > "$CACHE_HOME/wezterm-ollama/status-http_c__s__s_127.0.0.1_c_11434.cache"
+  printf '%s\nstale:1\t1B\t100\n' "$wrap_ts" > "$CACHE_HOME/wezterm-ollama/models-http_c__s__s_127.0.0.1_c_11434.cache"
+  out="$(run_cli status --format plain)"
+  assert_eq "$out" "🦙 ● llama3.2" "overflowing status cache timestamp does not serve stale data"
+  out="$(run_cli models)"
+  assert_eq "$out" "fresh:1" "overflowing models cache timestamp does not serve stale data"
+fi
 
 # Host isolation: different host misses cache
 cat > "$STATE_DIR/ps.json" <<'EOF'

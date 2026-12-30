@@ -251,6 +251,12 @@ validate_ttl() {
       die "$name must be a non-negative integer"
       ;;
   esac
+  # Strip leading zeros and bound digit length before 64-bit bash arithmetic
+  # so values >= 2^63 cannot wrap negative or truncate to a small TTL.
+  local trimmed="${val#"${val%%[!0]*}"}"
+  if (( ${#trimmed} > 18 )); then
+    die "$name must be a non-negative integer within 64-bit range"
+  fi
 }
 
 detect_ollama_bin() {
@@ -1449,7 +1455,8 @@ print("\x01" if UNSAFE.search(model) is not None else model)
 # Populates globals: STATUS_STATE ("running"|"stopped") and STATUS_MODELS (array)
 load_status() {
   local host="$1"
-  local ttl=$((10#$2))
+  local ttl_trimmed="${2#"${2%%[!0]*}"}"
+  local ttl=$((10#${ttl_trimmed:-0}))
   local force_refresh="$3"
 
   STATUS_STATE="stopped"
@@ -1480,7 +1487,9 @@ load_status() {
     case "${cached_ts:-}" in
       ''|*[!0-9]*) ;;
       *)
-        if [[ -n "$cached_state" ]] && (( 10#$now >= 10#$cached_ts && (10#$now - 10#$cached_ts) < ttl )); then
+        local ts_trimmed="${cached_ts#"${cached_ts%%[!0]*}"}"
+        ts_trimmed="${ts_trimmed:-0}"
+        if (( ${#ts_trimmed} <= 18 )) && [[ -n "$cached_state" ]] && (( 10#$now >= 10#$ts_trimmed && (10#$now - 10#$ts_trimmed) < ttl )); then
           STATUS_STATE="$cached_state"
           if (( ${#cached_models[@]} > 0 )); then
             STATUS_MODELS=("${cached_models[@]}")
@@ -1528,7 +1537,8 @@ load_status() {
 # Populates global: MODELS_ROWS (array of "name\tparams\tsize"). Returns 0 on success, 1 on failure.
 load_models() {
   local host="$1"
-  local ttl=$((10#$2))
+  local ttl_trimmed="${2#"${2%%[!0]*}"}"
+  local ttl=$((10#${ttl_trimmed:-0}))
   local force_refresh="$3"
 
   MODELS_ROWS=()
@@ -1555,7 +1565,9 @@ load_models() {
     case "${cached_ts:-}" in
       ''|*[!0-9]*) ;;
       *)
-        if (( ${#cached_rows[@]} > 0 && 10#$now >= 10#$cached_ts && (10#$now - 10#$cached_ts) < ttl )); then
+        local ts_trimmed="${cached_ts#"${cached_ts%%[!0]*}"}"
+        ts_trimmed="${ts_trimmed:-0}"
+        if (( ${#ts_trimmed} <= 18 && ${#cached_rows[@]} > 0 && 10#$now >= 10#$ts_trimmed && (10#$now - 10#$ts_trimmed) < ttl )); then
           MODELS_ROWS=("${cached_rows[@]}")
           return 0
         fi
