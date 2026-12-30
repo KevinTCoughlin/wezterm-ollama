@@ -749,11 +749,11 @@ def normalize_host(raw):
 
     host = port = None
     if hostport.startswith("["):
-        m = re.match(r"^\[([^\[\]]*)\]:([^\[\]]*)$", hostport)
+        m = re.match(r"^\[+([^\[\]]*)\]+:([^\[\]]*)$", hostport)
         if m:
             host, port = m.group(1), m.group(2)
         else:
-            m = re.match(r"^\[([^\[\]]*:[^\[\]]*)\]$", hostport)
+            m = re.match(r"^\[+([^\[\]]*)\]+$", hostport)
             if m:
                 host, port = m.group(1), ""
     else:
