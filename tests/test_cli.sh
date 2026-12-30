@@ -664,6 +664,15 @@ do
   done
 done
 
+# Python integers can exceed the range of a finite float.
+if command -v python3 >/dev/null 2>&1; then
+  reset_state
+  large_size="$(printf '1%0309d' 0)"
+  printf '{"models":[{"name":"large","size":%s}]}\n' "$large_size" > "$STATE_DIR/tags.json"
+  out="$(WEZTERM_OLLAMA_JSON_PARSER=python3 WEZTERM_OLLAMA_CACHE_TTL=0 run_cli models --json)"
+  assert_eq "$out" '[{"name":"large","params":"","size":'"$large_size"'}]' "python preserves large integer sizes"
+fi
+
 # Non-finite overflow float sizes (e.g. 1e999), scientific notation, and fractional sizes
 reset_state
 cat > "$STATE_DIR/tags.json" <<'EOF'
