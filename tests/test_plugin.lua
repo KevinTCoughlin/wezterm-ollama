@@ -861,6 +861,22 @@ do
     { "https://gpu-box:00000", "https://gpu-box:443" },
     { "http://localhost:00080", "http://localhost:80" },
     { "http://[::1]:8080/", "http://[::1]:8080" },
+    { "HTTP://gpu-box:11434", "http://gpu-box:11434" },
+    { "HTTPS://ollama.example.com", "https://ollama.example.com:443" },
+    { "HTTP://gpu-box", "http://gpu-box:80" },
+    { "127.0.0.1:11434?v=1", "http://127.0.0.1:11434?v=1" },
+    { "127.0.0.1:11434#frag", "http://127.0.0.1:11434#frag" },
+    { "gpu-box?v=1", "http://gpu-box:11434?v=1" },
+    { "https://ollama.example.com?v=1", "https://ollama.example.com:443?v=1" },
+    { "http://user:pass@gpu-box", "http://user:pass@gpu-box:80" },
+    { "user:pass@gpu-box:11434", "http://user:pass@gpu-box:11434" },
+    { "user:pass@gpu-box", "http://user:pass@gpu-box:11434" },
+    { "user@[::1]", "http://user@[::1]:11434" },
+    { "user:pass@[::1]:8080", "http://user:pass@[::1]:8080" },
+    { "user@:8080", "http://user@127.0.0.1:8080" },
+    { "user:pass@2001:db8::1", "http://user:pass@[2001:db8::1]:11434" },
+    { "[fe80::1%eth0]", "http://[fe80::1%eth0]:11434" },
+    { "http://[fe80::1%25eth0]", "http://[fe80::1%25eth0]:80" },
   }) do
     fake_env.OLLAMA_HOST = case[1]
     local chat = dofile("plugin/init.lua").create_quick_chat_action({ default_model = "gemma:2b" })
