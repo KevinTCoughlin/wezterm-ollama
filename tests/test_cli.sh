@@ -950,7 +950,18 @@ for pair in \
   "HTTP://gpu-box:11434|http://gpu-box:11434" \
   "HTTPS://ollama.example.com|https://ollama.example.com" \
   "http://::1|http://[::1]" \
+  "http://[::1|http://[::1]" \
+  "http://::1]|http://[::1]" \
+  "http://[[::1|http://[::1]" \
+  "http://user@[::1|http://user@[::1]" \
+  "https://[2001:db8::1/base|https://[2001:db8::1]/base" \
+  "https://2001:db8::1]/base|https://[2001:db8::1]/base" \
   "https://2001:db8::1/base|https://[2001:db8::1]/base" \
+  "http://[gpu-box]:8080|http://gpu-box:8080" \
+  "[gpu-box]:8080|http://gpu-box:8080" \
+  "http://[]:8080|http://127.0.0.1:8080" \
+  "[]:8080|http://127.0.0.1:8080" \
+  "[[::1|http://[::1]:11434" \
   "127.0.0.1:11434?v=1|http://127.0.0.1:11434?v=1" \
   "127.0.0.1:11434#frag|http://127.0.0.1:11434#frag" \
   "gpu-box?v=1|http://gpu-box:11434?v=1" \
