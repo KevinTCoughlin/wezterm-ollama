@@ -737,6 +737,31 @@ do
   done
 done
 
+# Unescaped C0 control characters inside JSON strings are invalid JSON across all parsers
+for raw_ctrl_payload in \
+  $'{"models":[{"name":"ok:1","note":"line1\nline2"}]}' \
+  $'{"models":[{"name":"ok:1","note":"a\tb"}]}' \
+  $'{"models":[{"name":"ok:1","note":"\033[31m"}]}' \
+  $'{"models":[{"name":"bad\033name:1"}]}'
+do
+  reset_state
+  printf '%s\n' "$raw_ctrl_payload" > "$STATE_DIR/ps.json"
+  printf '%s\n' "$raw_ctrl_payload" > "$STATE_DIR/tags.json"
+  for backend in jq python3 awk; do
+    if [[ "$backend" != "awk" ]] && ! command -v "$backend" >/dev/null 2>&1; then
+      continue
+    fi
+    out="$(WEZTERM_OLLAMA_JSON_PARSER="$backend" WEZTERM_OLLAMA_CACHE_TTL=0 run_cli status --format json)"
+    assert_contains "$out" '"status":"stopped"' "unescaped control char rejected in /api/ps via $backend"
+
+    set +e
+    WEZTERM_OLLAMA_JSON_PARSER="$backend" WEZTERM_OLLAMA_CACHE_TTL=0 run_cli models --json >/dev/null 2>&1
+    rc=$?
+    set -e
+    assert_exit "$rc" 1 "unescaped control char rejected in /api/tags via $backend"
+  done
+done
+
 # Legacy empty session file with underscores in model name preserves model prefix
 rm -rf "${SESSIONS_DIR:?}"/*
 touch "$SESSIONS_DIR/qwen_2.5_2026-01-05.json"
@@ -915,7 +940,17 @@ for backend in jq python3 awk; do
   assert_eq "$out" "fallback" "trailing JSON object ignored via $backend"
 done
 
-for invalid_json in '{"model":"truncated"' '{"model":"foo\xbar"' '{"model":"foo\u001"' '{"model":"ok","other":"bad\x1b"}' '{"model":"ok","other":"bad\u001"}'; do
+for invalid_json in \
+  '{"model":"truncated"' \
+  '{"model":"foo\xbar"' \
+  '{"model":"foo\u001"' \
+  '{"model":"ok","other":"bad\x1b"}' \
+  '{"model":"ok","other":"bad\u001"}' \
+  $'{"model":"ok","other":"line1\nline2"}' \
+  $'{"model":"ok","other":"a\tb"}' \
+  $'{"model":"ok","other":"\033[31m"}' \
+  $'{"model":"bad\033model"}'
+do
   printf '%s\n' "$invalid_json" > "$SESSIONS_DIR/fallback_2026-01-01.json"
   for backend in jq python3 awk; do
     if [[ "$backend" != "awk" ]] && ! command -v "$backend" >/dev/null 2>&1; then
