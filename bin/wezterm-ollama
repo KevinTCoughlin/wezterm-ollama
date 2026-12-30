@@ -2361,18 +2361,24 @@ EOF
   fi
 
   local names=() file base
-  while IFS= read -r file; do
+  while IFS= read -r -d '' file; do
     [[ -z "$file" || "$file" != *.json || ! -f "$file" ]] && continue
     base="${file##*/}"
     base="${base%.json}"
     if [[ -n "$base" ]] && ! is_unsafe_text "$base"; then
       names[${#names[@]}]="$base"
     fi
-  done < <(find -H "$sessions_dir" -maxdepth 1 -name '*.json' -type f 2>/dev/null | LC_ALL=C sort -r)
+  done < <(find -H "$sessions_dir" -maxdepth 1 -name '*.json' -type f -print0 2>/dev/null)
 
   if (( ${#names[@]} == 0 )); then
     die "no saved sessions found in $sessions_dir"
   fi
+
+  local sorted_names=()
+  while IFS= read -r base; do
+    [[ -n "$base" ]] && sorted_names[${#sorted_names[@]}]="$base"
+  done < <(printf '%s\n' "${names[@]}" | LC_ALL=C sort -r)
+  names=("${sorted_names[@]}")
 
   # Cap to 20 most recent sessions (matching plugin/init.lua)
   local items=() i limit=${#names[@]}
