@@ -1126,10 +1126,13 @@ for backend in jq python3 awk; do
 done
 
 # Newline-containing session filenames do not leak split fragments into the picker
+# (even when a file matching the trailing fragment exists in the current directory).
 rm -rf "${SESSIONS_DIR:?}"/*
+mkdir -p "$TMPDIR_TEST/cwd-collision"
 touch "$SESSIONS_DIR/"$'evil\nfake_2026-01-02.json'
+touch "$TMPDIR_TEST/cwd-collision/fake_2026-01-02.json"
 touch "$SESSIONS_DIR/safe_2026-01-01.json"
-out="$(WEZTERM_OLLAMA_SESSIONS_DIR="$SESSIONS_DIR" MOCK_FZF_LINE=1 run_cli sessions --print)"
+out="$(cd "$TMPDIR_TEST/cwd-collision" && WEZTERM_OLLAMA_SESSIONS_DIR="$SESSIONS_DIR" MOCK_FZF_LINE=1 run_cli sessions --print)"
 assert_eq "$out" "safe" "sessions ignores newline-split filename fragments"
 fzf_in="$(cat "$STATE_DIR/fzf.input")"
 assert_eq "$fzf_in" $'safe_2026-01-01\tsafe_2026-01-01' "newline-split filename fragments do not reach picker"
