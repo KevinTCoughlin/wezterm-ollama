@@ -728,6 +728,27 @@ parse_tags_json() {
             and (. < 8294 or . > 8297)
           )
         );
+      def size_int:
+        if type != "number" then "0"
+        elif (tostring | test("^[0-9]+$")) then tostring
+        elif (isfinite | not) or . < 0 then "0"
+        else
+          (floor | tostring) as $s |
+          if $s == "-0" or $s == "0" then "0"
+          elif ($s | test("^[0-9]+$")) then $s
+          else
+            ([$s | capture("^(?<int>[0-9]+)(?:\\.(?<frac>[0-9]+))?[eE](?<exp>[+-]?[0-9]+)$")][0]) as $m |
+            if $m == null then "0"
+            else
+              ($m.exp | tonumber) as $e |
+              ($m.frac // "") as $f |
+              if $e < 0 then "0"
+              elif $e >= ($f | length) then $m.int + $f + ("0" * ($e - ($f | length)))
+              else $m.int + $f[0:$e]
+              end
+            end
+          end
+        end;
       if length != 1 or (.[0] | type) != "object" or (.[0].models | type) != "array" then
         error("missing models array")
       else .[0] end
@@ -739,7 +760,7 @@ parse_tags_json() {
               . + [{
                 name: $n,
                 params: (if ($m.details | type) == "object" and ($m.details.parameter_size | safe_text) then $m.details.parameter_size else "" end),
-                size: (if ($m.size | type) == "number" then (if ($m.size | tostring | test("^[0-9]+$")) then ($m.size | tostring) elif ($m.size | isfinite) and $m.size >= 0 then ($m.size | floor) else 0 end) else 0 end)
+                size: ($m.size | size_int)
               }]
             else . end
         )
