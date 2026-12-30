@@ -150,7 +150,15 @@ set_normalized_host() {
     # default host 127.0.0.1, default port 11434, bracketed IPv6.
     local hostport="${raw%%[/?#]*}"
     local path="${raw#"$hostport"}"
+    local userinfo=""
     if [[ -n "$hostport" ]]; then
+      if [[ "$hostport" == *@* ]]; then
+        userinfo="${hostport%@*}@"
+        hostport="${hostport##*@}"
+        if [[ -z "$hostport" ]]; then
+          die "OLLAMA_HOST must include a hostname"
+        fi
+      fi
       local host="" port=""
       if [[ "$hostport" == \[*\]* ]]; then
         if [[ "$hostport" == *\]:* ]]; then
@@ -180,7 +188,7 @@ set_normalized_host() {
         hostport="${hostport}:11434"
       fi
     fi
-    raw="http://${hostport}${path}"
+    raw="http://${userinfo}${hostport}${path}"
   fi
 
   local after_scheme="${raw#*://}"
