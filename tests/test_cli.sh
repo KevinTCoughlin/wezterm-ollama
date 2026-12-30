@@ -854,6 +854,19 @@ set -e
 assert_exit "$rc" 1 "select fallback rejects out-of-range 08 cleanly"
 assert_contains "$err" "selection out of range" "select fallback 08 reports out-of-range instead of octal error"
 
+# Huge digit strings do not wrap around 64-bit bash arithmetic to select item 1 or 2
+for huge_idx in "18446744073709551617" "18446744073709551618" "99999999999999999999999999"; do
+  set +e
+  err="$(printf '%s\n' "$huge_idx" | WEZTERM_OLLAMA_NO_FZF=1 run_cli pick --print 2>&1)"
+  rc=$?
+  set -e
+  assert_exit "$rc" 1 "select fallback rejects overflowing index $huge_idx"
+  assert_contains "$err" "selection out of range" "select fallback $huge_idx reports out-of-range instead of wrapping"
+done
+
+out="$(printf '00000000000000000000000002\n' | WEZTERM_OLLAMA_NO_FZF=1 run_cli pick --print 2>/dev/null)"
+assert_eq "$out" "qwen2.5:7b" "select fallback accepts heavily zero-padded valid selection"
+
 # chat stops parsing options after -- and rejects extra positional args
 set +e
 err="$(run_cli chat llama3.2 -- --target inplace 2>&1)"
