@@ -68,6 +68,18 @@ set_normalized_port() {
   fi
 }
 
+# Strips stray leading '[' and trailing ']' from an IPv6 host literal (zero-fork).
+set_stripped_brackets() {
+  local h="$1"
+  while [[ "$h" == \[* ]]; do
+    h="${h#[}"
+  done
+  while [[ "$h" == *\] ]]; do
+    h="${h%]}"
+  done
+  STRIPPED_HOST="$h"
+}
+
 # Sets global NORMALIZED_HOST (zero-fork hot path; calls die directly in main shell).
 set_normalized_host() {
   local raw="${1:-$DEFAULT_HOST}"
@@ -128,13 +140,17 @@ set_normalized_host() {
     fi
     if [[ "$hostport" == \[*\]* ]]; then
       if [[ "$hostport" == *\]:* ]]; then
-        local host="${hostport%%]:*}]"
-        local port="${hostport#*]:}"
+        set_stripped_brackets "${hostport%%]:*}"
+        local port="${hostport##*]:}"
         set_normalized_port "$port" "$default_port"
-        hostport="${host}:${NORMALIZED_PORT}"
+        hostport="[${STRIPPED_HOST}]:${NORMALIZED_PORT}"
+      elif [[ "$hostport" == *\] && "$hostport" == *:*:* ]]; then
+        set_stripped_brackets "$hostport"
+        hostport="[${STRIPPED_HOST}]"
       fi
     elif [[ "$hostport" == *:*:* ]]; then
-      hostport="[${hostport}]" # Bracket unbracketed IPv6 literal so curl accepts it
+      set_stripped_brackets "$hostport"
+      hostport="[${STRIPPED_HOST}]" # Bracket unbracketed IPv6 literal so curl accepts it
     elif [[ "$hostport" == *:* ]]; then
       local host="${hostport%%:*}"
       local port="${hostport#*:}"
@@ -162,10 +178,13 @@ set_normalized_host() {
       local host="" port=""
       if [[ "$hostport" == \[*\]* ]]; then
         if [[ "$hostport" == *\]:* ]]; then
-          host="${hostport%%]:*}]"
-          port="${hostport#*]:}"
+          set_stripped_brackets "${hostport%%]:*}"
+          port="${hostport##*]:}"
           set_normalized_port "$port" "11434"
-          hostport="${host}:${NORMALIZED_PORT}"
+          hostport="[${STRIPPED_HOST}]:${NORMALIZED_PORT}"
+        elif [[ "$hostport" == *\] && "$hostport" == *:*:* ]]; then
+          set_stripped_brackets "$hostport"
+          hostport="[${STRIPPED_HOST}]:11434"
         else
           hostport="${hostport}:11434"
         fi
@@ -173,9 +192,8 @@ set_normalized_host() {
         set_normalized_port "${hostport#:}" "11434"
         hostport="127.0.0.1:${NORMALIZED_PORT}"
       elif [[ "$hostport" == *:*:* ]]; then
-        host="${hostport#[}"
-        host="${host%]}"
-        hostport="[${host}]:11434"
+        set_stripped_brackets "$hostport"
+        hostport="[${STRIPPED_HOST}]:11434"
       elif [[ "$hostport" == *:* ]]; then
         host="${hostport%%:*}"
         port="${hostport#*:}"
