@@ -739,7 +739,7 @@ parse_tags_json() {
               . + [{
                 name: $n,
                 params: (if ($m.details | type) == "object" and ($m.details.parameter_size | safe_text) then $m.details.parameter_size else "" end),
-                size: (if ($m.size | type) == "number" and ($m.size | isfinite) and $m.size >= 0 then ($m.size | floor) else 0 end)
+                size: (if ($m.size | type) == "number" then (if ($m.size | tostring | test("^[0-9]+$")) then ($m.size | tostring) elif ($m.size | isfinite) and $m.size >= 0 then ($m.size | floor) else 0 end) else 0 end)
               }]
             else . end
         )

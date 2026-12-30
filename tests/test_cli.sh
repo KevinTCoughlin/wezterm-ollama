@@ -683,14 +683,19 @@ do
   done
 done
 
-# Python integers can exceed the range of a finite float.
-if command -v python3 >/dev/null 2>&1; then
+# Large exact integer sizes must be preserved across jq, python3, and awk
+# (including values > 2^53, >= 10^21 where jq floor emits scientific notation,
+# and > 10^308 where float conversion overflows).
+large_size="$(printf '1%0309d' 0)"
+for backend in jq python3 awk; do
+  if [[ "$backend" != "awk" ]] && ! command -v "$backend" >/dev/null 2>&1; then
+    continue
+  fi
   reset_state
-  large_size="$(printf '1%0309d' 0)"
-  printf '{"models":[{"name":"large","size":%s}]}\n' "$large_size" > "$STATE_DIR/tags.json"
-  out="$(WEZTERM_OLLAMA_JSON_PARSER=python3 WEZTERM_OLLAMA_CACHE_TTL=0 run_cli models --json)"
-  assert_eq "$out" '[{"name":"large","params":"","size":'"$large_size"'}]' "python preserves large integer sizes"
-fi
+  printf '{"models":[{"name":"p53","size":9007199254740993},{"name":"s21","size":1000000000000000000000},{"name":"large","size":%s}]}\n' "$large_size" > "$STATE_DIR/tags.json"
+  out="$(WEZTERM_OLLAMA_JSON_PARSER="$backend" WEZTERM_OLLAMA_CACHE_TTL=0 run_cli models --json)"
+  assert_eq "$out" '[{"name":"p53","params":"","size":9007199254740993},{"name":"s21","params":"","size":1000000000000000000000},{"name":"large","params":"","size":'"$large_size"'}]' "$backend preserves large integer sizes"
+done
 
 # Non-finite overflow float sizes (e.g. 1e999), scientific notation, and fractional sizes
 reset_state
