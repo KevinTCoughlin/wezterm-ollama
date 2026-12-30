@@ -129,7 +129,8 @@ set_normalized_host() {
     if [[ "$hostport" == \[*\]* ]]; then
       if [[ "$hostport" == *\]:* ]]; then
         local host="${hostport%%]:*}"
-        host="${host#[}"
+        while [[ "$host" == \[* ]]; do host="${host#[}"; done
+        while [[ "$host" == *\] ]]; do host="${host%]}"; done
         if [[ -z "$host" ]]; then
           host="127.0.0.1"
         fi
@@ -186,7 +187,8 @@ set_normalized_host() {
       if [[ "$hostport" == \[*\]* ]]; then
         if [[ "$hostport" == *\]:* ]]; then
           host="${hostport%%]:*}"
-          host="${host#[}"
+          while [[ "$host" == \[* ]]; do host="${host#[}"; done
+          while [[ "$host" == *\] ]]; do host="${host%]}"; done
           if [[ -z "$host" ]]; then
             host="127.0.0.1"
           fi
