@@ -506,9 +506,9 @@ for m in data["models"]:
     }
     return 0
   }
-  function find_models_array(s, slen,    i, c, depth, sdepth, stack, prev, in_str, esc, kend, rest, pos) {
+  function find_models_array(s, slen,    i, c, sdepth, stack, expect, in_str, esc, kend, rest, pos, j) {
     if (s !~ /^[[:space:]]*[{]/) return 0
-    depth = 0; sdepth = 0; prev = ""; in_str = 0; esc = 0; pos = 0
+    sdepth = 0; expect = "val"; in_str = 0; esc = 0; pos = 0
     for (i = 1; i <= slen; i++) {
       c = substr(s, i, 1)
       if (in_str) {
@@ -522,51 +522,122 @@ for m in data["models"]:
           esc = 0
         }
         else if (c == "\\") { esc = 1 }
-        else if (c == "\"") { in_str = 0; prev = "\"" }
+        else if (c == "\"") { in_str = 0 }
         else if (c ~ /[\001-\037]/) { return 0 }
         continue
       }
       if (c ~ /[[:space:]]/) continue
-      if (prev == "\"" && c !~ /^[]}:,]$/) return 0
-      if ((prev == "}" || prev == "]") && c !~ /^[]},]$/) return 0
-      if (c == "\\") return 0
-      if (c == "{") { stack[++sdepth] = "{"; depth++; prev = c; continue }
-      if (c == "}") {
-        if (sdepth == 0 || stack[sdepth] != "{" || prev == ",") return 0
-        sdepth--
-        depth--
-        prev = c
-        if (sdepth == 0) {
-          if (substr(s, i + 1) !~ /^[[:space:]]*$/) return 0
-          return pos
+      if (expect == "done") return 0
+      if (expect == "colon") {
+        if (c != ":") return 0
+        expect = "val"
+        continue
+      }
+      if (expect == "obj_comma_or_end") {
+        if (c == ",") { expect = "obj_key"; continue }
+        if (c == "}") {
+          sdepth--
+          if (sdepth == 0) { expect = "done" }
+          else if (stack[sdepth] == "{") { expect = "obj_comma_or_end" }
+          else { expect = "arr_comma_or_end" }
+          continue
         }
-        continue
+        return 0
       }
-      if (c == "[") { stack[++sdepth] = "["; prev = c; continue }
-      if (c == "]") {
-        if (sdepth == 0 || stack[sdepth] != "[" || prev == ",") return 0
-        sdepth--
-        prev = c
-        continue
+      if (expect == "arr_comma_or_end") {
+        if (c == ",") { expect = "val"; continue }
+        if (c == "]") {
+          sdepth--
+          if (stack[sdepth] == "{") { expect = "obj_comma_or_end" }
+          else { expect = "arr_comma_or_end" }
+          continue
+        }
+        return 0
       }
-      if (c == "\"") {
-        if (sdepth == 1) {
-          kend = key_end(s, i, "models")
-          if (kend > 0) {
-            rest = substr(s, kend)
-            if (match(rest, /^[[:space:]]*:[[:space:]]*\[/) > 0) {
-              pos = kend + RSTART + RLENGTH - 1
-            } else if (match(rest, /^[[:space:]]*:/) > 0) {
-              pos = 0
+      if (expect == "obj_key_or_end" || expect == "obj_key") {
+        if (c == "}" && expect == "obj_key_or_end") {
+          sdepth--
+          if (sdepth == 0) { expect = "done" }
+          else if (stack[sdepth] == "{") { expect = "obj_comma_or_end" }
+          else { expect = "arr_comma_or_end" }
+          continue
+        }
+        if (c == "\"") {
+          if (sdepth == 1) {
+            kend = key_end(s, i, "models")
+            if (kend > 0) {
+              rest = substr(s, kend)
+              if (match(rest, /^[[:space:]]*:[[:space:]]*\[/) > 0) {
+                pos = kend + RSTART + RLENGTH - 1
+              } else if (match(rest, /^[[:space:]]*:/) > 0) {
+                pos = 0
+              }
             }
           }
+          in_str = 1
+          expect = "colon"
+          continue
         }
-        in_str = 1
+        return 0
+      }
+      if (c == "]" && expect == "arr_val_or_end") {
+        sdepth--
+        if (stack[sdepth] == "{") { expect = "obj_comma_or_end" }
+        else { expect = "arr_comma_or_end" }
         continue
       }
-      prev = c
+      if (c == "{") { stack[++sdepth] = "{"; expect = "obj_key_or_end"; continue }
+      if (c == "[") { stack[++sdepth] = "["; expect = "arr_val_or_end"; continue }
+      if (c == "\"") {
+        in_str = 1
+        expect = (stack[sdepth] == "{") ? "obj_comma_or_end" : "arr_comma_or_end"
+        continue
+      }
+      if (c == "t" && substr(s, i, 4) == "true") {
+        i += 3
+        expect = (stack[sdepth] == "{") ? "obj_comma_or_end" : "arr_comma_or_end"
+        continue
+      }
+      if (c == "f" && substr(s, i, 5) == "false") {
+        i += 4
+        expect = (stack[sdepth] == "{") ? "obj_comma_or_end" : "arr_comma_or_end"
+        continue
+      }
+      if (c == "n" && substr(s, i, 4) == "null") {
+        i += 3
+        expect = (stack[sdepth] == "{") ? "obj_comma_or_end" : "arr_comma_or_end"
+        continue
+      }
+      if (c == "-" || (c >= "0" && c <= "9")) {
+        j = i
+        if (c == "-") {
+          j++
+          if (j > slen) return 0
+          c = substr(s, j, 1)
+        }
+        if (c == "0") { j++ }
+        else if (c >= "1" && c <= "9") {
+          while (j <= slen && substr(s, j, 1) >= "0" && substr(s, j, 1) <= "9") j++
+        } else { return 0 }
+        if (j <= slen && substr(s, j, 1) == ".") {
+          j++
+          if (j > slen || substr(s, j, 1) < "0" || substr(s, j, 1) > "9") return 0
+          while (j <= slen && substr(s, j, 1) >= "0" && substr(s, j, 1) <= "9") j++
+        }
+        if (j <= slen && (substr(s, j, 1) == "e" || substr(s, j, 1) == "E")) {
+          j++
+          if (j <= slen && (substr(s, j, 1) == "+" || substr(s, j, 1) == "-")) j++
+          if (j > slen || substr(s, j, 1) < "0" || substr(s, j, 1) > "9") return 0
+          while (j <= slen && substr(s, j, 1) >= "0" && substr(s, j, 1) <= "9") j++
+        }
+        i = j - 1
+        expect = (stack[sdepth] == "{") ? "obj_comma_or_end" : "arr_comma_or_end"
+        continue
+      }
+      return 0
     }
-    return 0
+    if (in_str || sdepth != 0 || expect != "done") return 0
+    return pos
   }
   function decode_str(rest,    out, j, ch, e, hex, bad, hi, lo) {
     out = ""; e = 0; bad = 0
@@ -811,9 +882,9 @@ for m in data["models"]:
     }
     return 0
   }
-  function find_models_array(s, slen,    i, c, depth, sdepth, stack, prev, in_str, esc, kend, rest, pos) {
+  function find_models_array(s, slen,    i, c, sdepth, stack, expect, in_str, esc, kend, rest, pos, j) {
     if (s !~ /^[[:space:]]*[{]/) return 0
-    depth = 0; sdepth = 0; prev = ""; in_str = 0; esc = 0; pos = 0
+    sdepth = 0; expect = "val"; in_str = 0; esc = 0; pos = 0
     for (i = 1; i <= slen; i++) {
       c = substr(s, i, 1)
       if (in_str) {
@@ -827,51 +898,122 @@ for m in data["models"]:
           esc = 0
         }
         else if (c == "\\") { esc = 1 }
-        else if (c == "\"") { in_str = 0; prev = "\"" }
+        else if (c == "\"") { in_str = 0 }
         else if (c ~ /[\001-\037]/) { return 0 }
         continue
       }
       if (c ~ /[[:space:]]/) continue
-      if (prev == "\"" && c !~ /^[]}:,]$/) return 0
-      if ((prev == "}" || prev == "]") && c !~ /^[]},]$/) return 0
-      if (c == "\\") return 0
-      if (c == "{") { stack[++sdepth] = "{"; depth++; prev = c; continue }
-      if (c == "}") {
-        if (sdepth == 0 || stack[sdepth] != "{" || prev == ",") return 0
-        sdepth--
-        depth--
-        prev = c
-        if (sdepth == 0) {
-          if (substr(s, i + 1) !~ /^[[:space:]]*$/) return 0
-          return pos
+      if (expect == "done") return 0
+      if (expect == "colon") {
+        if (c != ":") return 0
+        expect = "val"
+        continue
+      }
+      if (expect == "obj_comma_or_end") {
+        if (c == ",") { expect = "obj_key"; continue }
+        if (c == "}") {
+          sdepth--
+          if (sdepth == 0) { expect = "done" }
+          else if (stack[sdepth] == "{") { expect = "obj_comma_or_end" }
+          else { expect = "arr_comma_or_end" }
+          continue
         }
-        continue
+        return 0
       }
-      if (c == "[") { stack[++sdepth] = "["; prev = c; continue }
-      if (c == "]") {
-        if (sdepth == 0 || stack[sdepth] != "[" || prev == ",") return 0
-        sdepth--
-        prev = c
-        continue
+      if (expect == "arr_comma_or_end") {
+        if (c == ",") { expect = "val"; continue }
+        if (c == "]") {
+          sdepth--
+          if (stack[sdepth] == "{") { expect = "obj_comma_or_end" }
+          else { expect = "arr_comma_or_end" }
+          continue
+        }
+        return 0
       }
-      if (c == "\"") {
-        if (sdepth == 1) {
-          kend = key_end(s, i, "models")
-          if (kend > 0) {
-            rest = substr(s, kend)
-            if (match(rest, /^[[:space:]]*:[[:space:]]*\[/) > 0) {
-              pos = kend + RSTART + RLENGTH - 1
-            } else if (match(rest, /^[[:space:]]*:/) > 0) {
-              pos = 0
+      if (expect == "obj_key_or_end" || expect == "obj_key") {
+        if (c == "}" && expect == "obj_key_or_end") {
+          sdepth--
+          if (sdepth == 0) { expect = "done" }
+          else if (stack[sdepth] == "{") { expect = "obj_comma_or_end" }
+          else { expect = "arr_comma_or_end" }
+          continue
+        }
+        if (c == "\"") {
+          if (sdepth == 1) {
+            kend = key_end(s, i, "models")
+            if (kend > 0) {
+              rest = substr(s, kend)
+              if (match(rest, /^[[:space:]]*:[[:space:]]*\[/) > 0) {
+                pos = kend + RSTART + RLENGTH - 1
+              } else if (match(rest, /^[[:space:]]*:/) > 0) {
+                pos = 0
+              }
             }
           }
+          in_str = 1
+          expect = "colon"
+          continue
         }
-        in_str = 1
+        return 0
+      }
+      if (c == "]" && expect == "arr_val_or_end") {
+        sdepth--
+        if (stack[sdepth] == "{") { expect = "obj_comma_or_end" }
+        else { expect = "arr_comma_or_end" }
         continue
       }
-      prev = c
+      if (c == "{") { stack[++sdepth] = "{"; expect = "obj_key_or_end"; continue }
+      if (c == "[") { stack[++sdepth] = "["; expect = "arr_val_or_end"; continue }
+      if (c == "\"") {
+        in_str = 1
+        expect = (stack[sdepth] == "{") ? "obj_comma_or_end" : "arr_comma_or_end"
+        continue
+      }
+      if (c == "t" && substr(s, i, 4) == "true") {
+        i += 3
+        expect = (stack[sdepth] == "{") ? "obj_comma_or_end" : "arr_comma_or_end"
+        continue
+      }
+      if (c == "f" && substr(s, i, 5) == "false") {
+        i += 4
+        expect = (stack[sdepth] == "{") ? "obj_comma_or_end" : "arr_comma_or_end"
+        continue
+      }
+      if (c == "n" && substr(s, i, 4) == "null") {
+        i += 3
+        expect = (stack[sdepth] == "{") ? "obj_comma_or_end" : "arr_comma_or_end"
+        continue
+      }
+      if (c == "-" || (c >= "0" && c <= "9")) {
+        j = i
+        if (c == "-") {
+          j++
+          if (j > slen) return 0
+          c = substr(s, j, 1)
+        }
+        if (c == "0") { j++ }
+        else if (c >= "1" && c <= "9") {
+          while (j <= slen && substr(s, j, 1) >= "0" && substr(s, j, 1) <= "9") j++
+        } else { return 0 }
+        if (j <= slen && substr(s, j, 1) == ".") {
+          j++
+          if (j > slen || substr(s, j, 1) < "0" || substr(s, j, 1) > "9") return 0
+          while (j <= slen && substr(s, j, 1) >= "0" && substr(s, j, 1) <= "9") j++
+        }
+        if (j <= slen && (substr(s, j, 1) == "e" || substr(s, j, 1) == "E")) {
+          j++
+          if (j <= slen && (substr(s, j, 1) == "+" || substr(s, j, 1) == "-")) j++
+          if (j > slen || substr(s, j, 1) < "0" || substr(s, j, 1) > "9") return 0
+          while (j <= slen && substr(s, j, 1) >= "0" && substr(s, j, 1) <= "9") j++
+        }
+        i = j - 1
+        expect = (stack[sdepth] == "{") ? "obj_comma_or_end" : "arr_comma_or_end"
+        continue
+      }
+      return 0
     }
-    return 0
+    if (in_str || sdepth != 0 || expect != "done") return 0
+    return pos
   }
   function decode_str(rest,    out, j, ch, e, hex, bad, hi, lo) {
     out = ""; e = 0; bad = 0
@@ -1089,9 +1231,8 @@ print("\x01" if UNSAFE.search(model) is not None else model)
   END {
     len = length(src)
     if (src !~ /^[[:space:]]*[{]/) exit 1
-    depth = 0
     sdepth = 0
-    prev = ""
+    expect = "val"
     in_str = 0
     esc = 0
     found = 0
@@ -1109,99 +1250,169 @@ print("\x01" if UNSAFE.search(model) is not None else model)
           esc = 0
         }
         else if (c == "\\") { esc = 1 }
-        else if (c == "\"") { in_str = 0; prev = "\"" }
+        else if (c == "\"") { in_str = 0 }
         else if (c ~ /[\001-\037]/) { exit 1 }
         continue
       }
       if (c ~ /[[:space:]]/) continue
-      if (prev == "\"" && c !~ /^[]}:,]$/) exit 1
-      if ((prev == "}" || prev == "]") && c !~ /^[]},]$/) exit 1
-      if (c == "\\") exit 1
-      if (c == "{") { stack[++sdepth] = "{"; depth++; prev = c; continue }
-      if (c == "}") {
-        if (sdepth == 0 || stack[sdepth] != "{" || prev == ",") exit 1
-        sdepth--
-        depth--
-        prev = c
-        if (sdepth == 0) {
-          if (substr(src, i + 1) !~ /^[[:space:]]*$/) exit 1
-          if (!found || result == "") exit 1
-          print result
-          exit 0
+      if (expect == "done") exit 1
+      if (expect == "colon") {
+        if (c != ":") exit 1
+        expect = "val"
+        continue
+      }
+      if (expect == "obj_comma_or_end") {
+        if (c == ",") { expect = "obj_key"; continue }
+        if (c == "}") {
+          sdepth--
+          if (sdepth == 0) { expect = "done" }
+          else if (stack[sdepth] == "{") { expect = "obj_comma_or_end" }
+          else { expect = "arr_comma_or_end" }
+          continue
         }
-        continue
+        exit 1
       }
-      if (c == "[") { stack[++sdepth] = "["; prev = c; continue }
-      if (c == "]") {
-        if (sdepth == 0 || stack[sdepth] != "[" || prev == ",") exit 1
-        sdepth--
-        prev = c
-        continue
+      if (expect == "arr_comma_or_end") {
+        if (c == ",") { expect = "val"; continue }
+        if (c == "]") {
+          sdepth--
+          if (stack[sdepth] == "{") { expect = "obj_comma_or_end" }
+          else { expect = "arr_comma_or_end" }
+          continue
+        }
+        exit 1
       }
-      if (c == "\"") {
-        # JSON keys can spell any letter of "model" as a Unicode escape.
-        if (sdepth == 1 && match(substr(src, i), /^"(m|\\u006[dD])(o|\\u006[fF])(d|\\u0064)(e|\\u0065)(l|\\u006[cC])"/)) {
-          key_len = RLENGTH
-          rest = substr(src, i + key_len)
-          if (match(rest, /^[[:space:]]*:[[:space:]]*"/) > 0) {
-            val_offset = i + key_len + RSTART + RLENGTH - 1
-            out = ""
-            e = 0
-            bad = 0
-            closed = 0
-            for (j = val_offset; j <= len; j++) {
-              ch = substr(src, j, 1)
-              if (e) {
-                if (ch == "b" || ch == "f" || ch == "n" || ch == "r" || ch == "t") { bad = 1 }
-                else if (ch == "u") {
-                  hex = tolower(substr(src, j + 1, 4))
-                  if (hex !~ /^[0-9a-f][0-9a-f][0-9a-f][0-9a-f]$/) {
+      if (expect == "obj_key_or_end" || expect == "obj_key") {
+        if (c == "}" && expect == "obj_key_or_end") {
+          sdepth--
+          if (sdepth == 0) { expect = "done" }
+          else if (stack[sdepth] == "{") { expect = "obj_comma_or_end" }
+          else { expect = "arr_comma_or_end" }
+          continue
+        }
+        if (c == "\"") {
+          # JSON keys can spell any letter of "model" as a Unicode escape.
+          if (sdepth == 1 && match(substr(src, i), /^"(m|\\u006[dD])(o|\\u006[fF])(d|\\u0064)(e|\\u0065)(l|\\u006[cC])"/)) {
+            key_len = RLENGTH
+            rest = substr(src, i + key_len)
+            if (match(rest, /^[[:space:]]*:[[:space:]]*"/) > 0) {
+              val_offset = i + key_len + RSTART + RLENGTH - 1
+              out = ""
+              e = 0
+              bad = 0
+              closed = 0
+              for (j = val_offset; j <= len; j++) {
+                ch = substr(src, j, 1)
+                if (e) {
+                  if (ch == "b" || ch == "f" || ch == "n" || ch == "r" || ch == "t") { bad = 1 }
+                  else if (ch == "u") {
+                    hex = tolower(substr(src, j + 1, 4))
+                    if (hex !~ /^[0-9a-f][0-9a-f][0-9a-f][0-9a-f]$/) {
+                      exit 1
+                    }
+                    if (hex ~ /^00[01]/ || hex == "007f" || hex ~ /^00[89]/ || hex ~ /^202[a-e]/ || hex ~ /^206[6-9]/) {
+                      bad = 1
+                    } else if (hex ~ /^00[2-7]/) {
+                      # Decode printable ASCII without relying on gawk strtonum.
+                      hi = substr(hex, 3, 1)
+                      lo = index("0123456789abcdef", substr(hex, 4, 1)) - 1
+                      out = out sprintf("%c", hi * 16 + lo)
+                    } else {
+                      out = out "\\u" hex
+                    }
+                    j += 4
+                  } else if (ch == "\"" || ch == "\\" || ch == "/") {
+                    out = out ch
+                  } else {
                     exit 1
                   }
-                  if (hex ~ /^00[01]/ || hex == "007f" || hex ~ /^00[89]/ || hex ~ /^202[a-e]/ || hex ~ /^206[6-9]/) {
-                    bad = 1
-                  } else if (hex ~ /^00[2-7]/) {
-                    # Decode printable ASCII without relying on gawk strtonum.
-                    hi = substr(hex, 3, 1)
-                    lo = index("0123456789abcdef", substr(hex, 4, 1)) - 1
-                    out = out sprintf("%c", hi * 16 + lo)
-                  } else {
-                    out = out "\\u" hex
-                  }
-                  j += 4
-                } else if (ch == "\"" || ch == "\\" || ch == "/") {
-                  out = out ch
-                } else {
-                  exit 1
+                  e = 0
                 }
-                e = 0
+                else if (ch == "\\") { e = 1 }
+                else if (ch == "\"") {
+                  closed = 1
+                  if (bad || is_unsafe(out)) { found = 1; result = "\001" }
+                  else if (out == "") { found = 0; result = "" }
+                  else { found = 1; result = out }
+                  i = j
+                  break
+                }
+                else if (ch ~ /[\001-\037]/) { exit 1 }
+                else { out = out ch }
               }
-              else if (ch == "\\") { e = 1 }
-              else if (ch == "\"") {
-                closed = 1
-                if (bad || is_unsafe(out)) { found = 1; result = "\001" }
-                else if (out == "") { found = 0; result = "" }
-                else { found = 1; result = out }
-                i = j
-                break
-              }
-              else if (ch ~ /[\001-\037]/) { exit 1 }
-              else { out = out ch }
+              if (!closed) exit 1
+              expect = "obj_comma_or_end"
+              continue
+            } else if (match(rest, /^[[:space:]]*:/) > 0) {
+              found = 0
+              result = ""
             }
-            if (!closed) exit 1
-            prev = "\""
-            continue
-          } else if (match(rest, /^[[:space:]]*:/) > 0) {
-            found = 0
-            result = ""
           }
+          in_str = 1
+          expect = "colon"
+          continue
         }
-        in_str = 1
+        exit 1
+      }
+      if (c == "]" && expect == "arr_val_or_end") {
+        sdepth--
+        if (stack[sdepth] == "{") { expect = "obj_comma_or_end" }
+        else { expect = "arr_comma_or_end" }
         continue
       }
-      prev = c
+      if (c == "{") { stack[++sdepth] = "{"; expect = "obj_key_or_end"; continue }
+      if (c == "[") { stack[++sdepth] = "["; expect = "arr_val_or_end"; continue }
+      if (c == "\"") {
+        in_str = 1
+        expect = (stack[sdepth] == "{") ? "obj_comma_or_end" : "arr_comma_or_end"
+        continue
+      }
+      if (c == "t" && substr(src, i, 4) == "true") {
+        i += 3
+        expect = (stack[sdepth] == "{") ? "obj_comma_or_end" : "arr_comma_or_end"
+        continue
+      }
+      if (c == "f" && substr(src, i, 5) == "false") {
+        i += 4
+        expect = (stack[sdepth] == "{") ? "obj_comma_or_end" : "arr_comma_or_end"
+        continue
+      }
+      if (c == "n" && substr(src, i, 4) == "null") {
+        i += 3
+        expect = (stack[sdepth] == "{") ? "obj_comma_or_end" : "arr_comma_or_end"
+        continue
+      }
+      if (c == "-" || (c >= "0" && c <= "9")) {
+        j = i
+        if (c == "-") {
+          j++
+          if (j > len) exit 1
+          c = substr(src, j, 1)
+        }
+        if (c == "0") { j++ }
+        else if (c >= "1" && c <= "9") {
+          while (j <= len && substr(src, j, 1) >= "0" && substr(src, j, 1) <= "9") j++
+        } else { exit 1 }
+        if (j <= len && substr(src, j, 1) == ".") {
+          j++
+          if (j > len || substr(src, j, 1) < "0" || substr(src, j, 1) > "9") exit 1
+          while (j <= len && substr(src, j, 1) >= "0" && substr(src, j, 1) <= "9") j++
+        }
+        if (j <= len && (substr(src, j, 1) == "e" || substr(src, j, 1) == "E")) {
+          j++
+          if (j <= len && (substr(src, j, 1) == "+" || substr(src, j, 1) == "-")) j++
+          if (j > len || substr(src, j, 1) < "0" || substr(src, j, 1) > "9") exit 1
+          while (j <= len && substr(src, j, 1) >= "0" && substr(src, j, 1) <= "9") j++
+        }
+        i = j - 1
+        expect = (stack[sdepth] == "{") ? "obj_comma_or_end" : "arr_comma_or_end"
+        continue
+      }
+      exit 1
     }
-    exit 1
+    if (in_str || sdepth != 0 || expect != "done" || !found || result == "") exit 1
+    print result
+    exit 0
   }
   ' 2>/dev/null
 }
