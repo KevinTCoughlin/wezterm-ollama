@@ -930,6 +930,16 @@ class NormalizeHostTest(unittest.TestCase):
             ("127.0.0.1:" + "9" * 5000, "http://127.0.0.1:11434"),
             ("http://127.0.0.1:00000011434", "http://127.0.0.1:11434"),
             ("http://127.0.0.1:00000", "http://127.0.0.1:80"),
+            ("http://[gpu-box]", "http://gpu-box"),
+            ("[gpu-box]", "http://gpu-box:11434"),
+            ("http://[localhost]", "http://localhost"),
+            ("[localhost]", "http://localhost:11434"),
+            ("http://[]", "http://127.0.0.1"),
+            ("[]", "http://127.0.0.1:11434"),
+            ("http://[[::1]]", "http://[::1]"),
+            ("[[::1]]", "http://[::1]:11434"),
+            ("http://[[::1]]:8080", "http://[::1]:8080"),
+            ("[[::1]]:8080", "http://[::1]:8080"),
         ]
         for raw, expected in cases:
             self.assertEqual(chat.normalize_host(raw), expected, raw)
