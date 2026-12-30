@@ -1624,7 +1624,13 @@ pick_item() {
       die "invalid selection: $reply"
       ;;
   esac
-  local idx=$((10#$reply))
+  # Strip leading zeros and bound digit length before 64-bit arithmetic
+  # so inputs like 2^64 + 1 cannot wrap around to a valid index.
+  local trimmed="${reply#"${reply%%[!0]*}"}"
+  if [[ -z "$trimmed" || ${#trimmed} -gt 9 ]]; then
+    die "selection out of range: $reply"
+  fi
+  local idx=$((10#$trimmed))
   if (( idx < 1 || idx > ${#ids[@]} )); then
     die "selection out of range: $reply"
   fi
