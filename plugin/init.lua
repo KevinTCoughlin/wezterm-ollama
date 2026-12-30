@@ -219,17 +219,30 @@ local function host_from_env(value)
   local default_port = "11434"
   if not scheme then
     scheme, rest = "http", value
-  elseif scheme == "http" then
-    default_port = "80"
-  elseif scheme == "https" then
-    default_port = "443"
+  else
+    scheme = scheme:lower()
+    if scheme == "http" then
+      default_port = "80"
+    elseif scheme == "https" then
+      default_port = "443"
+    end
   end
 
-  local hostport, path = rest:match("^([^/]*)(.*)$")
+  local hostport, path = rest:match("^([^/?#]*)(.*)$")
+  local userinfo = ""
+  local before_at, after_at = hostport:match("^(.*)@([^@]*)$")
+  if before_at then
+    userinfo = before_at .. "@"
+    hostport = after_at
+  end
   -- net.SplitHostPort: "[v6]:port" or "host:port" with exactly one colon.
   local host, port
   if hostport:sub(1, 1) == "[" then
     host, port = hostport:match("^%[([^%[%]]*)%]:([^%[%]]*)$")
+    if not host then
+      host = hostport:match("^%[([^%[%]]*:[^%[%]]*)%]$")
+      port = ""
+    end
   else
     host, port = hostport:match("^([^:%[%]]*):([^:%[%]]*)$")
   end
@@ -256,7 +269,7 @@ local function host_from_env(value)
   else
     port = tostring(port_number)
   end
-  return scheme .. "://" .. host .. ":" .. port .. path
+  return scheme .. "://" .. userinfo .. host .. ":" .. port .. path
 end
 
 -- Precedence, highest first: the options passed to the call, the options
