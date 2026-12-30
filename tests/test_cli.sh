@@ -805,6 +805,31 @@ do
   done
 done
 
+# Non-JSON whitespace (\v, \f) is rejected outside strings across all parsers (RFC 8259)
+for bad_ws_payload in \
+  $'{"models":[{"name":"a"}],"x":\f1}' \
+  $'{"models":[{"name":"a"}],"x":\v1}' \
+  $'\f{"models":[{"name":"a"}]}' \
+  $'{"models":[{"name":"a"}]}\v'
+do
+  reset_state
+  printf '%s\n' "$bad_ws_payload" > "$STATE_DIR/ps.json"
+  printf '%s\n' "$bad_ws_payload" > "$STATE_DIR/tags.json"
+  for backend in jq python3 awk; do
+    if [[ "$backend" != "awk" ]] && ! command -v "$backend" >/dev/null 2>&1; then
+      continue
+    fi
+    out="$(WEZTERM_OLLAMA_JSON_PARSER="$backend" WEZTERM_OLLAMA_CACHE_TTL=0 run_cli status --format json)"
+    assert_contains "$out" '"status":"stopped"' "non-JSON whitespace rejected in /api/ps via $backend"
+
+    set +e
+    WEZTERM_OLLAMA_JSON_PARSER="$backend" WEZTERM_OLLAMA_CACHE_TTL=0 run_cli models --json >/dev/null 2>&1
+    rc=$?
+    set -e
+    assert_exit "$rc" 1 "non-JSON whitespace rejected in /api/tags via $backend"
+  done
+done
+
 # Legacy empty session file with underscores in model name preserves model prefix
 rm -rf "${SESSIONS_DIR:?}"/*
 touch "$SESSIONS_DIR/qwen_2.5_2026-01-05.json"
@@ -1003,7 +1028,11 @@ for invalid_json in \
   '{"model":"ok","x":{"a"}}' \
   '{"model":"ok","x"::1}' \
   '{"model":"ok","x":"model":"bad"}' \
-  '{"model":"ok","x":1e}'
+  '{"model":"ok","x":1e}' \
+  $'{"model":"ok","x":\f1}' \
+  $'{"model":"ok","x":\v1}' \
+  $'\f{"model":"ok"}' \
+  $'{"model":"ok"}\v'
 do
   printf '%s\n' "$invalid_json" > "$SESSIONS_DIR/fallback_2026-01-01.json"
   for backend in jq python3 awk; do
