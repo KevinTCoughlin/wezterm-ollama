@@ -718,6 +718,70 @@ def chat(host, model, out=None, prompt_in=input, style=None, timeout=300.0, sess
             save()
 
 
+def normalize_host(raw):
+    """Normalize OLLAMA_HOST / --host matching Ollama CLI (envconfig.Host)."""
+    value = (raw or "").strip().strip("'\"").strip()
+    if not value:
+        return DEFAULT_HOST
+
+    match = re.match(r"^([A-Za-z][A-Za-z0-9+.-]*)://(.*)$", value)
+    if match:
+        scheme, rest = match.group(1).lower(), match.group(2)
+        default_port = {"http": "80", "https": "443"}.get(scheme)
+        if default_port is None:
+            return value.rstrip("/")
+        explicit_scheme = True
+    else:
+        scheme, rest = "http", value
+        default_port = "11434"
+        explicit_scheme = False
+
+    delim = re.search(r"[/?#]", rest)
+    if delim:
+        hostport, path = rest[:delim.start()], rest[delim.start():]
+    else:
+        hostport, path = rest, ""
+
+    userinfo = ""
+    if "@" in hostport:
+        userinfo, hostport = hostport.rsplit("@", 1)
+        userinfo += "@"
+
+    host = port = None
+    if hostport.startswith("["):
+        m = re.match(r"^\[([^\[\]]*)\]:([^\[\]]*)$", hostport)
+        if m:
+            host, port = m.group(1), m.group(2)
+    else:
+        m = re.match(r"^([^:\[\]]*):([^:\[\]]*)$", hostport)
+        if m:
+            host, port = m.group(1), m.group(2)
+
+    if host is None:
+        trimmed = hostport.strip("[]")
+        if trimmed and re.match(r"^[0-9A-Fa-f:.]+$", trimmed) and (
+            ":" in trimmed or re.match(r"^\d+\.\d+\.\d+\.\d+$", trimmed)
+        ):
+            host = trimmed
+        else:
+            host = hostport
+        port = ""
+
+    if not host:
+        host = "127.0.0.1"
+    if ":" in host:
+        host = "[" + host + "]"
+
+    if port:
+        port_num = int(port) if port.isdigit() else 0
+        port = str(port_num) if 1 <= port_num <= 65535 else default_port
+    elif not explicit_scheme:
+        port = default_port
+
+    suffix = (":" + port) if port else ""
+    return ("%s://%s%s%s%s" % (scheme, userinfo, host, suffix, path)).rstrip("/")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--host", default=None,
@@ -754,9 +818,7 @@ def main(argv=None):
             return 1
         return 0
 
-    host = (args.host or os.environ.get("OLLAMA_HOST") or DEFAULT_HOST).rstrip("/")
-    if not host.startswith(("http://", "https://")):
-        host = "http://" + host
+    host = normalize_host(args.host or os.environ.get("OLLAMA_HOST"))
     # Text the terminal cannot take as UTF-8 becomes U+FFFD, not an exception.
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):

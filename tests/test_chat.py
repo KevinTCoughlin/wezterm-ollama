@@ -884,6 +884,45 @@ class ScriptTest(FakeServerTest):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(b"[1] hi", result.stdout)
 
+    def test_host_from_environment_normalizes_ollama_formats(self):
+        port = self.base.rsplit(":", 1)[1]
+        for raw in (":%s/echo" % port, '  "%s/echo/"  ' % self.base, "'127.0.0.1:%s/echo/'" % port):
+            env = child_env()
+            env["OLLAMA_HOST"] = raw
+            result = subprocess.run([sys.executable, "-I", SCRIPT, "m"], input=b"hi\n", stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, env=env, timeout=30)
+            self.assertEqual(result.returncode, 0, (raw, result.stderr))
+            self.assertIn(b"[1] hi", result.stdout, raw)
+
+
+class NormalizeHostTest(unittest.TestCase):
+    def test_envconfig_formats(self):
+        cases = [
+            ("", chat.DEFAULT_HOST),
+            ("   ", chat.DEFAULT_HOST),
+            ('""', chat.DEFAULT_HOST),
+            ("0.0.0.0", "http://0.0.0.0:11434"),
+            ("localhost", "http://localhost:11434"),
+            ("gpu-box:11434", "http://gpu-box:11434"),
+            (":8080", "http://127.0.0.1:8080"),
+            (":8080/base/", "http://127.0.0.1:8080/base"),
+            ("::1", "http://[::1]:11434"),
+            ("[::1]", "http://[::1]:11434"),
+            ("[::1]:8080", "http://[::1]:8080"),
+            ("[::1]:8080/base/", "http://[::1]:8080/base"),
+            ('"http://127.0.0.1:11434/"', "http://127.0.0.1:11434"),
+            ("  'https://ollama.example.com/base/'  ", "https://ollama.example.com/base"),
+            ("http://127.0.0.1", "http://127.0.0.1"),
+            ("https://ollama.example.com", "https://ollama.example.com"),
+            ("http://user:pass@localhost:11434/", "http://user:pass@localhost:11434"),
+            ("http://localhost:08080", "http://localhost:8080"),
+            ("http://localhost:99999", "http://localhost:80"),
+            ("localhost:99999", "http://localhost:11434"),
+            ("http://example.com:8080?x=1", "http://example.com:8080?x=1"),
+        ]
+        for raw, expected in cases:
+            self.assertEqual(chat.normalize_host(raw), expected, raw)
+
 
 class SessionScriptTest(FakeServerTest, SessionDirTest):
     """The command lines the plugin builds: chat, list, resume and delete."""
