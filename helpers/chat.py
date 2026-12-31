@@ -763,8 +763,9 @@ def normalize_host(raw):
 
     if host is None:
         trimmed = hostport.strip("[]")
-        if trimmed and re.match(r"^[0-9A-Fa-f:.]+$", trimmed) and (
-            ":" in trimmed or re.match(r"^\d+\.\d+\.\d+\.\d+$", trimmed)
+        if trimmed and (
+            re.match(r"^[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*(?:%[A-Za-z0-9._~%-]+)?$", trimmed)
+            or re.match(r"^\d+\.\d+\.\d+\.\d+$", trimmed)
         ):
             host = trimmed
         else:
