@@ -940,6 +940,12 @@ class NormalizeHostTest(unittest.TestCase):
             ("[[::1]]", "http://[::1]:11434"),
             ("http://[[::1]]:8080", "http://[::1]:8080"),
             ("[[::1]]:8080", "http://[::1]:8080"),
+            ("http://[2001:db8::1%25eth0", "http://[2001:db8::1%25eth0]"),
+            ("http://2001:db8::1%25eth0]", "http://[2001:db8::1%25eth0]"),
+            ("http://[[2001:db8::1%25eth0", "http://[2001:db8::1%25eth0]"),
+            ("http://user@[2001:db8::1%25eth0", "http://user@[2001:db8::1%25eth0]"),
+            ("[fe80::1%eth0", "http://[fe80::1%eth0]:11434"),
+            ("fe80::1%eth0]", "http://[fe80::1%eth0]:11434"),
         ]
         for raw, expected in cases:
             self.assertEqual(chat.normalize_host(raw), expected, raw)
