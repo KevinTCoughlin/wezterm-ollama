@@ -764,7 +764,7 @@ def normalize_host(raw):
     if host is None:
         trimmed = hostport.strip("[]")
         if trimmed and (
-            re.match(r"^[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*(?:%[A-Za-z0-9._~%-]+)?$", trimmed)
+            (trimmed.count(":") >= 2 and re.match(r"^[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*(?:%[A-Za-z0-9._~%-]+)?$", trimmed))
             or re.match(r"^\d+\.\d+\.\d+\.\d+$", trimmed)
         ):
             host = trimmed
@@ -774,14 +774,14 @@ def normalize_host(raw):
 
     if not host:
         host = "127.0.0.1"
-    if ":" in host:
+    if host.count(":") >= 2:
         host = "[" + host + "]"
 
     if port:
         trimmed = port.lstrip("0") if re.match(r"\A[0-9]+\Z", port) else ""
         port_num = int(trimmed) if 0 < len(trimmed) <= 5 else 0
         port = str(port_num) if 1 <= port_num <= 65535 else default_port
-    elif not explicit_scheme:
+    elif not explicit_scheme and host.count(":") != 1:
         port = default_port
 
     suffix = (":" + port) if port else ""
