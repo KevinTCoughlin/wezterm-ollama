@@ -1062,11 +1062,13 @@ class TerminalTest(unittest.TestCase):
         cls.server.wait()
         cls.server.stdout.close()
 
-    def spawn(self, case, args=("--", "m")):
+    def spawn(self, case, args=("--", "m"), ignore_sigint=False):
         import pty
 
         pid, fd = pty.fork()
         if pid == 0:
+            if ignore_sigint:
+                signal.signal(signal.SIGINT, signal.SIG_IGN)
             os.execve(sys.executable, [sys.executable, "-I", SCRIPT, "--host", self.base + "/" + case] + list(args),
                       child_env())
         self.addCleanup(self.reap, pid, fd)
@@ -1113,16 +1115,18 @@ class TerminalTest(unittest.TestCase):
         self.fail("chat did not exit")
 
     def test_ctrl_c_stops_the_reply_and_keeps_the_chat(self):
-        pid, fd = self.spawn("slow")
-        seen = [b""]
-        self.read_until(fd, b">>> ", seen)
-        os.write(fd, b"go\r")
-        self.read_until(fd, b"tick tick", seen)
-        os.write(fd, b"\x03")
-        self.read_until(fd, b"^C", seen)
-        self.read_until(fd, b">>> ", seen, start=seen[0].rindex(b"^C"))
-        os.write(fd, b"/bye\r")
-        self.assertEqual(self.wait_exit(pid, fd, seen), 0)
+        for ignore_sigint in (False, True):
+            with self.subTest(ignore_sigint=ignore_sigint):
+                pid, fd = self.spawn("slow", ignore_sigint=ignore_sigint)
+                seen = [b""]
+                self.read_until(fd, b">>> ", seen)
+                os.write(fd, b"go\r")
+                self.read_until(fd, b"tick tick", seen)
+                os.write(fd, b"\x03")
+                self.read_until(fd, b"^C", seen)
+                self.read_until(fd, b">>> ", seen, start=seen[0].rindex(b"^C"))
+                os.write(fd, b"/bye\r")
+                self.assertEqual(self.wait_exit(pid, fd, seen), 0)
 
     def test_hostile_reply_in_a_terminal(self):
         pid, fd = self.spawn("hostile")
