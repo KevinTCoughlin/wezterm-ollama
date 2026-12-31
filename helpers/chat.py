@@ -27,6 +27,7 @@ import binascii
 import json
 import os
 import re
+import signal
 import stat
 import sys
 import time
@@ -789,6 +790,8 @@ def normalize_host(raw):
 
 
 def main(argv=None):
+    if signal.getsignal(signal.SIGINT) == signal.SIG_IGN:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--host", default=None,
                         help="Ollama base URL (default: OLLAMA_HOST, else " + DEFAULT_HOST + ")")
