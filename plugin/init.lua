@@ -420,9 +420,15 @@ local function parse_model_info(response)
       if valid_model_name(name) and not seen[name] then
         seen[name] = true
         local details = type(model.details) == "table" and model.details or {}
+        local size = model.size
+        if type(size) == "number" and size >= 0 and size < math.huge then
+          size = math.floor(size)
+        else
+          size = 0
+        end
         table.insert(models, {
           name = name,
-          size = type(model.size) == "number" and model.size or 0,
+          size = size,
           params = type(details.parameter_size) == "string" and not unsafe_text(details.parameter_size)
             and details.parameter_size or "",
         })

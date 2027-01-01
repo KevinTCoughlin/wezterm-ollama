@@ -61,6 +61,14 @@ function wezterm.json_parse(value)
         { name = "\27[31mevil", model = "must-not-fallback:4b" },
       },
     }
+  elseif value == "model-sizes" then
+    return {
+      models = {
+        { name = "unknown:latest", size = -1048576 },
+        { name = "fractional:latest", size = 1536.75 },
+        { name = "overflow:latest", size = math.huge },
+      },
+    }
   elseif value == "wrong-shape" then
     return { message = "not an Ollama model response" }
   elseif value == "several" then
@@ -410,6 +418,13 @@ window = fake_window()
 plugin.create_model_selector_action({ host = "http://127.0.2.7:11434", cache_ttl = 0 })(window, "pane")
 assert_equal(window.toasts[1], "Ollama: No models found. Is Ollama running?", "no models toast")
 assert_equal(#window.performed, 0, "no selector without models")
+
+-- Model sizes are whole byte counts, with invalid values treated as unknown.
+enqueue(true, "model-sizes", "")
+models = plugin.fetch_models({ host = "http://127.0.2.7:11434", cache_ttl = 0 })
+assert_equal(models[1].size, 0, "negative model size is unknown")
+assert_equal(models[2].size, 1536, "fractional model size is truncated to whole bytes")
+assert_equal(models[3].size, 0, "infinite model size is unknown")
 
 -- Quick chat with no default model falls back to the selector.
 local quick = plugin.create_quick_chat_action({ host = "http://127.0.2.8:11434" })
