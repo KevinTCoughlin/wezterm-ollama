@@ -406,6 +406,19 @@ for bad_model in "--insecure" "-h" $'bad\033[31mmodel' $'bad\tmodel' $'bad\nmode
   assert_contains "$err" "invalid model name" "unsafe/flag chat model error message"
 done
 
+# A successful empty model list is a cache hit until expiry or --refresh.
+reset_state
+printf '%s\n' '{"models":[]}' > "$STATE_DIR/tags.json"
+out="$(WEZTERM_OLLAMA_CACHE_TTL=600 run_cli models --json)"
+assert_eq "$out" '[]' "models returns an empty inventory"
+printf '%s\n' '{"models":[{"name":"fresh:1"}]}' > "$STATE_DIR/tags.json"
+out="$(WEZTERM_OLLAMA_CACHE_TTL=600 run_cli models --json)"
+assert_eq "$out" '[]' "models reuses the cached empty inventory"
+curl_count="$(wc -l < "$STATE_DIR/curl.calls" | tr -d ' ')"
+assert_eq "$curl_count" "1" "empty inventory cache hit does not invoke curl"
+out="$(WEZTERM_OLLAMA_CACHE_TTL=600 run_cli models --refresh)"
+assert_eq "$out" "fresh:1" "models --refresh bypasses the cached empty inventory"
+
 # ---------------------------------------------------------------------------
 # 4. pick (--print, fzf, select fallback, cancel)
 # ---------------------------------------------------------------------------
