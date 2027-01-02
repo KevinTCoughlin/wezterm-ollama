@@ -238,9 +238,10 @@ local function host_from_env(value)
   -- net.SplitHostPort: "[v6]:port" or "host:port" with exactly one colon.
   local host, port
   if hostport:sub(1, 1) == "[" then
-    host, port = hostport:match("^%[([^%[%]]*)%]:([^%[%]]*)$")
+    -- Doubled brackets ("[[::1]]:8080") are unwrapped too, as the CLI does.
+    host, port = hostport:match("^%[+([^%[%]]*)%]+:([^%[%]]*)$")
     if not host then
-      host = hostport:match("^%[([^%[%]]*:[^%[%]]*)%]$")
+      host = hostport:match("^%[+([^%[%]]*:[^%[%]]*)%]+$")
       port = ""
     end
   else
