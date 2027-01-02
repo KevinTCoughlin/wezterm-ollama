@@ -1613,8 +1613,11 @@ load_models() {
       *)
         local ts_trimmed="${cached_ts#"${cached_ts%%[!0]*}"}"
         ts_trimmed="${ts_trimmed:-0}"
-        if (( ${#ts_trimmed} <= 18 && ${#cached_rows[@]} > 0 && 10#$now >= 10#$ts_trimmed && (10#$now - 10#$ts_trimmed) < ttl )); then
-          MODELS_ROWS=("${cached_rows[@]}")
+        if (( ${#ts_trimmed} <= 18 && 10#$now >= 10#$ts_trimmed && (10#$now - 10#$ts_trimmed) < ttl )); then
+          # A timestamp with no rows represents a successful empty inventory.
+          if (( ${#cached_rows[@]} > 0 )); then
+            MODELS_ROWS=("${cached_rows[@]}")
+          fi
           return 0
         fi
         ;;
